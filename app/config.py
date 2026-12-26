@@ -41,10 +41,15 @@ FFMPEG_PATH, FFPROBE_PATH = init_ffmpeg_paths()
 
 
 def detect_js_runtimes() -> dict[str, dict[str, str]]:
-    """Detect supported JS runtimes (deno >= 2.3 / node >= 22 / bun) for yt-dlp EJS."""
+    """Detect supported JS runtimes (quickjs / deno / node / bun) for yt-dlp EJS."""
     runtimes: dict[str, dict[str, str]] = {}
 
     candidate_bins = {
+        "quickjs": [
+            shutil.which("qjs"),
+            "/usr/bin/qjs",
+            "/usr/local/bin/qjs",
+        ],
         "deno": [
             shutil.which("deno"),
             "/usr/local/bin/deno",
@@ -76,9 +81,14 @@ def detect_js_runtimes() -> dict[str, dict[str, str]]:
 def get_js_runtime_status() -> dict[str, Any]:
     """Return actual yt-dlp compatibility status for detected JS runtimes."""
     try:
-        from yt_dlp.utils._jsruntime import BunJsRuntime, DenoJsRuntime, NodeJsRuntime
+        from yt_dlp.utils._jsruntime import BunJsRuntime, DenoJsRuntime, NodeJsRuntime, QuickJsRuntime
 
-        classes = {"deno": DenoJsRuntime, "node": NodeJsRuntime, "bun": BunJsRuntime}
+        classes = {
+            "quickjs": QuickJsRuntime,
+            "deno": DenoJsRuntime,
+            "node": NodeJsRuntime,
+            "bun": BunJsRuntime,
+        }
         details: dict[str, Any] = {}
         for name, cfg in JS_RUNTIMES.items():
             cls = classes.get(name)

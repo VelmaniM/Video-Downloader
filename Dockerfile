@@ -1,23 +1,17 @@
-FROM denoland/deno:bin AS deno
-
-FROM python:3.12-slim
+FROM python:3.12-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8765 \
-    DENO_V8_FLAGS="--max-old-space-size=128" \
-    DENO_NO_UPDATE_CHECK=1 \
     MALLOC_ARENA_MAX=2
 
-# Install ffmpeg (media merging) and curl (healthcheck / utilities)
+# Install ffmpeg (media merging) and quickjs (lightweight ~15MB RAM JS runtime for yt-dlp EJS)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    quickjs \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-
-# Install Deno >= 2.3 (official yt-dlp default JS runtime for YouTube EJS)
-COPY --from=deno /deno /usr/local/bin/deno
 
 WORKDIR /app
 

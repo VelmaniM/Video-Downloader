@@ -82,6 +82,24 @@
     $("errorBox").classList.add("hidden");
   }
 
+  async function readJsonSafe(res, fallbackMsg) {
+    const text = await res.text();
+    if (!text || !text.trim()) {
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        throw new Error("Server is waking up or restarting. Please try again in a few seconds.");
+      }
+      throw new Error(fallbackMsg || `Server returned an empty response (HTTP ${res.status}).`);
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        throw new Error("Server is waking up or restarting. Please try again in a few seconds.");
+      }
+      throw new Error(fallbackMsg || `Unexpected server response (HTTP ${res.status}). Please retry.`);
+    }
+  }
+
   // Trigger browser save + auto-remove from list once completed
   function triggerAutoSaveAndRemove(job) {
     if (!job || !job.id || state.autoHandled.has(job.id)) return;
@@ -170,7 +188,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res, "Could not analyze this link.");
       if (!res.ok) throw new Error(data.detail || "Could not analyze this link.");
 
       state.inspected = data;
@@ -296,7 +314,7 @@
           speed_profile: $("speedProfile")?.value || "turbo",
         }),
       });
-      const payload = await res.json();
+      const payload = await readJsonSafe(res, "Could not start download.");
       if (!res.ok) throw new Error(payload.detail || "Could not start download.");
       upsertJob(payload.job);
       toast("Download started!", "ok");
@@ -369,7 +387,7 @@
           })),
         }),
       });
-      const payload = await res.json();
+      const payload = await readJsonSafe(res, "Batch download failed.");
       if (!res.ok) throw new Error(payload.detail || "Batch download failed.");
       (payload.jobs || []).forEach(upsertJob);
       toast(`Started ${payload.jobs.length} download(s)!`, "ok");
@@ -480,11 +498,11 @@
     try {
       if (action === "cancel") {
         const res = await fetch(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" });
-        const d = await res.json();
+        const d = await readJsonSafe(res, "Could not cancel.");
         if (d.job) upsertJob(d.job);
       } else if (action === "retry") {
         const res = await fetch(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
-        const d = await res.json();
+        const d = await readJsonSafe(res, "Could not resume.");
         if (!res.ok) throw new Error(d.detail || "Could not resume.");
         if (d.job) upsertJob(d.job);
         toast("Resuming…", "ok");
