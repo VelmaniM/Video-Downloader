@@ -396,13 +396,9 @@ def translate_error(raw: str) -> str:
     if "private video" in low or "video is private" in low:
         return "This video is private and cannot be downloaded."
     if "not a bot" in low or "sign in to confirm you're not a bot" in low or "sign in to confirm you\u2019re not a bot" in low:
-        return (
-            "YouTube asked for sign-in verification (common on cloud servers like Render). "
-            "Upload your own cookies.txt below (or set YTDLP_COOKIES_B64 in Render), "
-            "or run OmniDL locally on your computer."
-        )
+        return "This video couldn't be accessed right now due to platform verification. Please try again later."
     if "sign in to confirm" in low or "login required" in low or "log in" in low or ("cookies" in low and "sign in" in low):
-        return "This platform requested sign-in. Upload your own cookies.txt below to access it with your account."
+        return "This video requires sign-in on that platform and isn't publicly accessible."
     if "confirm your age" in low or "age-restricted" in low:
         return "This video is age-restricted and cannot be downloaded publicly."
     if "video unavailable" in low or "not available" in low or "has been removed" in low or "deleted" in low:
