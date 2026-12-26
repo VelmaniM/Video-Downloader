@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import ipaddress
 import os
 import shutil
@@ -86,6 +87,40 @@ STALL_TIMEOUT_SECONDS = 25          # Auto-reconnect & resume if zero bytes arri
 MAX_AUTO_RESUMES = 6                # Automatic stall/drop/rate-limit resume attempts per job
 MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # Require at least 512 MB free before starting
 SUPPORTED_BROWSERS = {"chrome", "safari", "firefox", "brave", "edge", "chromium", "opera"}
+ENV_COOKIE_FILE = COOKIES_DIR / ".env_cookies.txt"
+
+
+def get_default_cookiefile() -> Optional[Path]:
+    """Return a configured default Netscape cookies.txt path from env vars, if present."""
+    env_path = os.environ.get("YTDLP_COOKIES_PATH", "").strip()
+    if env_path:
+        p = Path(env_path).expanduser()
+        if p.is_file():
+            return p
+
+    raw_bytes: Optional[bytes] = None
+    b64_val = os.environ.get("YTDLP_COOKIES_B64", "").strip()
+    if b64_val:
+        try:
+            raw_bytes = base64.b64decode(b64_val, validate=False)
+        except Exception:
+            raw_bytes = None
+    elif os.environ.get("YTDLP_COOKIES_CONTENT", "").strip():
+        raw_bytes = os.environ["YTDLP_COOKIES_CONTENT"].encode("utf-8")
+
+    if raw_bytes:
+        try:
+            if not ENV_COOKIE_FILE.is_file() or ENV_COOKIE_FILE.read_bytes() != raw_bytes:
+                ENV_COOKIE_FILE.write_bytes(raw_bytes)
+                try:
+                    os.chmod(ENV_COOKIE_FILE, 0o600)
+                except OSError:
+                    pass
+            return ENV_COOKIE_FILE
+        except OSError:
+            return None
+
+    return None
 
 
 def get_disk_status() -> dict[str, int | float]:

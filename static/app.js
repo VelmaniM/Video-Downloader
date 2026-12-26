@@ -8,7 +8,81 @@
     jobs: new Map(),
     autoHandled: new Set(),
     eventSource: null,
+    cookiesFileId: localStorage.getItem("omnidl_cookies_id") || null,
+    cookiesName: localStorage.getItem("omnidl_cookies_name") || null,
+    serverCookiesConfigured: false,
   };
+
+  function syncCookiesUI() {
+    const btn = $("cookiesBtn");
+    const label = $("cookiesBtnLabel");
+    const clearBtn = $("clearCookiesBtn");
+    if (!btn || !label || !clearBtn) return;
+
+    if (state.cookiesFileId) {
+      btn.classList.add("active");
+      label.textContent = state.cookiesName ? `Cookies: ${state.cookiesName}` : "Cookies Active";
+      clearBtn.classList.remove("hidden");
+    } else if (state.serverCookiesConfigured) {
+      btn.classList.add("active");
+      label.textContent = "Server Cookies Active";
+      clearBtn.classList.add("hidden");
+    } else {
+      btn.classList.remove("active");
+      label.textContent = "Sign-in Cookies";
+      clearBtn.classList.add("hidden");
+    }
+  }
+
+  async function uploadCookiesFile(file) {
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      const res = await fetch("/api/cookies/upload", { method: "POST", body: form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not upload cookies.txt.");
+      state.cookiesFileId = data.cookies_file_id;
+      state.cookiesName = data.name || "cookies.txt";
+      localStorage.setItem("omnidl_cookies_id", state.cookiesFileId);
+      localStorage.setItem("omnidl_cookies_name", state.cookiesName);
+      syncCookiesUI();
+      toast("Cookies uploaded — retry Analyze Link!", "ok");
+    } catch (err) {
+      toast(err.message || "Cookies upload failed.", "err");
+    }
+  }
+
+  $("cookiesBtn")?.addEventListener("click", () => $("cookiesFileInput")?.click());
+  $("errorUploadCookiesBtn")?.addEventListener("click", () => $("cookiesFileInput")?.click());
+  $("cookiesFileInput")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (file) await uploadCookiesFile(file);
+    e.target.value = "";
+  });
+  $("clearCookiesBtn")?.addEventListener("click", async () => {
+    const id = state.cookiesFileId;
+    state.cookiesFileId = null;
+    state.cookiesName = null;
+    localStorage.removeItem("omnidl_cookies_id");
+    localStorage.removeItem("omnidl_cookies_name");
+    syncCookiesUI();
+    if (id) {
+      fetch(`/api/cookies/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => {});
+    }
+    toast("Cookies removed", "info");
+  });
+
+  fetch("/api/health")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => {
+      if (d) {
+        state.serverCookiesConfigured = Boolean(d.cookies_configured);
+        syncCookiesUI();
+      }
+    })
+    .catch(() => {});
+  syncCookiesUI();
 
   function toast(msg, kind = "info") {
     const el = document.createElement("div");
@@ -56,6 +130,8 @@
 
   function showError(msg) {
     $("errorText").textContent = msg;
+    const isAuthError = /cookies|sign-in|sign in|login|verification/i.test(String(msg || ""));
+    $("errorCookieAction")?.classList.toggle("hidden", !isAuthError);
     $("errorBox").classList.remove("hidden");
   }
   function hideError() {
@@ -147,7 +223,10 @@
       const res = await fetch("/api/inspect", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({
+          url,
+          cookies_file_id: state.cookiesFileId || null,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Could not analyze this link.");
@@ -273,6 +352,7 @@
           extractor: data.extractor,
           duration: data.duration,
           speed_profile: $("speedProfile")?.value || "turbo",
+          cookies_file_id: state.cookiesFileId || null,
         }),
       });
       const payload = await res.json();
@@ -345,6 +425,7 @@
             extractor: data.extractor,
             duration: e.duration,
             speed_profile: $("speedProfile")?.value || "turbo",
+            cookies_file_id: state.cookiesFileId || null,
           })),
         }),
       });

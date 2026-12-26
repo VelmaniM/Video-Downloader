@@ -28,6 +28,14 @@
         </div>
         <h1 class="brand-name">Omni<span class="accent">DL</span></h1>
       </div>
+      <div class="header-actions">
+        <input type="file" id="cookiesFileInput" accept=".txt,text/plain" class="hidden" />
+        <button type="button" class="cookie-pill" id="cookiesBtn" title="Upload Netscape cookies.txt for authenticated access (e.g. YouTube on cloud servers)">
+          <span class="cookie-dot" aria-hidden="true"></span>
+          <span id="cookiesBtnLabel">Sign-in Cookies</span>
+        </button>
+        <button type="button" class="icon-btn ghost hidden" id="clearCookiesBtn" title="Remove uploaded cookies.txt" aria-label="Remove uploaded cookies">✕</button>
+      </div>
     </header>
 
     <!-- Main Content -->
@@ -88,6 +96,10 @@
         <div class="alert-body">
           <strong>Couldn't analyze that link</strong>
           <p id="errorText"></p>
+          <div class="alert-actions hidden" id="errorCookieAction">
+            <button type="button" class="secondary-btn sm" id="errorUploadCookiesBtn">Upload cookies.txt</button>
+            <span class="alert-hint">Export Netscape cookies.txt from a logged-in browser tab.</span>
+          </div>
         </div>
         <button type="button" class="icon-btn ghost" id="dismissErrorBtn" aria-label="Dismiss error">✕</button>
       </div>

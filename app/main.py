@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import uuid
@@ -26,6 +27,7 @@ from .config import (
     STATIC_DIR,
     SUPPORTED_BROWSERS,
     format_bytes,
+    get_default_cookiefile,
     get_disk_status,
     is_safe_http_url,
 )
@@ -84,6 +86,7 @@ def health():
         "supported_browsers": sorted(SUPPORTED_BROWSERS),
         "speed_profiles": SPEED_PROFILES,
         "default_speed_profile": DEFAULT_SPEED_PROFILE,
+        "cookies_configured": get_default_cookiefile() is not None,
     }
 
 
@@ -264,14 +267,42 @@ def open_downloads_folder():
 
 @app.post("/api/cookies/upload")
 async def upload_cookies(file: UploadFile = File(...)):
-    """Upload a Netscape cookies.txt file for private or login-gated social media URLs."""
+    """Upload a Netscape cookies.txt file for authenticated access to supported platforms."""
     content = await file.read(2 * 1024 * 1024 + 1)
+    if not content:
+        raise HTTPException(status_code=400, detail="Cookies file is empty.")
     if len(content) > 2 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Cookies file is too large (max 2 MB).")
+    if b"\x00" in content[:4096]:
+        raise HTTPException(status_code=400, detail="Please upload a plain-text Netscape cookies.txt file.")
+    text_sample = content.decode("utf-8", errors="ignore")
+    if "\t" not in text_sample and "netscape" not in text_sample.lower():
+        raise HTTPException(
+            status_code=400,
+            detail="File doesn't look like a Netscape cookies.txt export.",
+        )
     cookie_id = f"cookies_{uuid.uuid4().hex[:10]}.txt"
     dest = COOKIES_DIR / cookie_id
     dest.write_bytes(content)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
     return {"ok": True, "cookies_file_id": cookie_id, "name": file.filename or "cookies.txt"}
+
+
+@app.delete("/api/cookies/{cookies_file_id}")
+def delete_cookies(cookies_file_id: str):
+    """Delete a previously uploaded cookies file from the server."""
+    safe_name = Path(cookies_file_id).name
+    if not safe_name.startswith("cookies_") or not safe_name.endswith(".txt"):
+        raise HTTPException(status_code=400, detail="Invalid cookies file ID.")
+    target = (COOKIES_DIR / safe_name).resolve()
+    if target.parent != COOKIES_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid cookies file ID.")
+    if target.is_file():
+        target.unlink()
+    return {"ok": True}
 
 
 @app.get("/api/thumbnail")
