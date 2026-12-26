@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from .config import (
     DOWNLOADS_DIR,
     FFMPEG_PATH,
     FFPROBE_PATH,
+    IS_CLOUD_MODE,
     JOBS_FILE,
     JS_RUNTIMES,
     MAX_AUTO_RESUMES,
@@ -672,6 +674,7 @@ class DownloadManager:
         self._subscribers: dict[asyncio.Queue[str], Optional[str]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_persist = 0.0
+        self._inspect_sem = threading.Semaphore(1 if IS_CLOUD_MODE else 4)
         self._load_jobs()
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -800,23 +803,29 @@ class DownloadManager:
 
         info = None
         last_exc: Optional[Exception] = None
-        for idx, target_url in enumerate(_candidate_urls(url)):
+        candidates = _candidate_urls(url)
+        with self._inspect_sem:
             try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(target_url, download=False)
-                if info:
-                    break
-            except DownloadError as exc:
-                last_exc = exc
-                low = str(exc).lower()
-                if idx + 1 < len(_candidate_urls(url)) and (
-                    "live event has ended" in low or "no video formats found" in low
-                ):
-                    continue
-                raise ValueError(translate_error(str(exc))) from exc
-            except Exception as exc:
-                last_exc = exc
-                raise ValueError(translate_error(str(exc))) from exc
+                for idx, target_url in enumerate(candidates):
+                    try:
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            info = ydl.extract_info(target_url, download=False)
+                        if info:
+                            break
+                    except DownloadError as exc:
+                        last_exc = exc
+                        low = str(exc).lower()
+                        if idx + 1 < len(candidates) and (
+                            "live event has ended" in low or "no video formats found" in low
+                        ):
+                            continue
+                        raise ValueError(translate_error(str(exc))) from exc
+                    except Exception as exc:
+                        last_exc = exc
+                        raise ValueError(translate_error(str(exc))) from exc
+            finally:
+                if IS_CLOUD_MODE:
+                    gc.collect()
 
         if not info and last_exc:
             raise ValueError(translate_error(str(last_exc))) from last_exc

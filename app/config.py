@@ -22,16 +22,18 @@ for _d in (DOWNLOADS_DIR, TEMP_DIR, COOKIES_DIR):
 
 
 def init_ffmpeg_paths() -> tuple[Optional[str], Optional[str]]:
-    """Ensure static-ffmpeg binaries are on PATH and return (ffmpeg_path, ffprobe_path)."""
-    try:
-        import static_ffmpeg
-
-        static_ffmpeg.add_paths()
-    except Exception:
-        pass
-
+    """Ensure ffmpeg/ffprobe binaries are on PATH; skip static-ffmpeg if system binaries exist."""
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
+    if not ffmpeg_path or not ffprobe_path:
+        try:
+            import static_ffmpeg
+
+            static_ffmpeg.add_paths()
+        except Exception:
+            pass
+        ffmpeg_path = shutil.which("ffmpeg")
+        ffprobe_path = shutil.which("ffprobe")
     return ffmpeg_path, ffprobe_path
 
 
@@ -96,23 +98,6 @@ def get_js_runtime_status() -> dict[str, Any]:
 
 JS_RUNTIMES = detect_js_runtimes()
 
-# Concurrency & resilience defaults tuned for full internet speed on 5hr+ & post-live videos
-MAX_CONCURRENT_DOWNLOADS = 2
-# Note: Do NOT set http_chunk_size globally — YouTube's DASH/post-live segment CDN
-# hangs/times out when Range headers are forced onto small segment requests.
-SPEED_PROFILES: dict[str, int] = {
-    "max": 24,       # Fiber / Gigabit — saturates fast connections (~15-25+ MB/s)
-    "turbo": 16,     # Default — fast & stable (~11-18 MB/s)
-    "balanced": 8,   # Moderate Wi-Fi (~5-8 MB/s)
-    "gentle": 2,     # Strict rate-limited sites
-}
-DEFAULT_SPEED_PROFILE = "turbo"
-CONCURRENT_FRAGMENTS = SPEED_PROFILES[DEFAULT_SPEED_PROFILE]
-DOWNLOAD_BUFFER_SIZE = 1024 * 1024  # 1 MB disk/socket buffer for high-speed streaming
-STALL_TIMEOUT_SECONDS = 25          # Auto-reconnect & resume if zero bytes arrive for 25s
-MAX_AUTO_RESUMES = 6                # Automatic stall/drop/rate-limit resume attempts per job
-MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # Require at least 512 MB free before starting
-SUPPORTED_BROWSERS = {"chrome", "safari", "firefox", "brave", "edge", "chromium", "opera"}
 IS_CLOUD_MODE = (
     os.environ.get("OMNIDL_CLOUD_MODE", "").strip().lower() in ("1", "true", "yes")
     or os.environ.get("RENDER", "").strip().lower() in ("1", "true", "yes")
@@ -120,6 +105,24 @@ IS_CLOUD_MODE = (
 )
 FILE_RETENTION_SECONDS = max(300, int(os.environ.get("FILE_RETENTION_SECONDS", "1800")))
 ENV_COOKIE_FILE = COOKIES_DIR / ".env_cookies.txt"
+
+# Concurrency & resilience defaults (tuned down on cloud free tiers to prevent OOM restarts)
+MAX_CONCURRENT_DOWNLOADS = 1 if IS_CLOUD_MODE else 2
+# Note: Do NOT set http_chunk_size globally — YouTube's DASH/post-live segment CDN
+# hangs/times out when Range headers are forced onto small segment requests.
+SPEED_PROFILES: dict[str, int] = {
+    "max": 12 if IS_CLOUD_MODE else 24,
+    "turbo": 8 if IS_CLOUD_MODE else 16,
+    "balanced": 4 if IS_CLOUD_MODE else 8,
+    "gentle": 2,
+}
+DEFAULT_SPEED_PROFILE = "turbo"
+CONCURRENT_FRAGMENTS = SPEED_PROFILES[DEFAULT_SPEED_PROFILE]
+DOWNLOAD_BUFFER_SIZE = (256 * 1024) if IS_CLOUD_MODE else (1024 * 1024)
+STALL_TIMEOUT_SECONDS = 25          # Auto-reconnect & resume if zero bytes arrive for 25s
+MAX_AUTO_RESUMES = 6                # Automatic stall/drop/rate-limit resume attempts per job
+MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # Require at least 512 MB free before starting
+SUPPORTED_BROWSERS = {"chrome", "safari", "firefox", "brave", "edge", "chromium", "opera"}
 
 
 def get_default_cookiefile() -> Optional[Path]:

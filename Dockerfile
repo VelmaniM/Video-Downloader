@@ -4,7 +4,10 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PORT=8765
+    PORT=8765 \
+    DENO_V8_FLAGS="--max-old-space-size=128" \
+    DENO_NO_UPDATE_CHECK=1 \
+    MALLOC_ARENA_MAX=2
 
 # Install ffmpeg (media merging) and curl (healthcheck / utilities)
 RUN apt-get update && apt-get install -y --no-install-recommends \
