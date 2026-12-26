@@ -798,6 +798,9 @@ class DownloadManager:
                 "skip_download": True,
                 "noplaylist": True,
                 "extract_flat": "in_playlist",
+                "extractor_retries": 1,
+                "retries": 2,
+                "socket_timeout": 15,
             }
         )
 
@@ -819,9 +822,13 @@ class DownloadManager:
                             "live event has ended" in low or "no video formats found" in low
                         ):
                             continue
+                        if warnings:
+                            print(f"[inspect warn] {target_url}: {' | '.join(warnings[-5:])}", file=sys.stderr, flush=True)
                         raise ValueError(translate_error(str(exc))) from exc
                     except Exception as exc:
                         last_exc = exc
+                        if warnings:
+                            print(f"[inspect err] {target_url}: {' | '.join(warnings[-5:])}", file=sys.stderr, flush=True)
                         raise ValueError(translate_error(str(exc))) from exc
             finally:
                 if IS_CLOUD_MODE:
