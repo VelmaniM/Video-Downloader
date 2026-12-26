@@ -1,0 +1,354 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+import httpx
+import yt_dlp
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .config import (
+    COOKIES_DIR,
+    DEFAULT_SPEED_PROFILE,
+    DOWNLOADS_DIR,
+    FFMPEG_PATH,
+    JS_RUNTIMES,
+    SPEED_PROFILES,
+    STATIC_DIR,
+    SUPPORTED_BROWSERS,
+    format_bytes,
+    get_disk_status,
+    is_safe_http_url,
+)
+from .downloader import manager
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    manager.attach_loop(asyncio.get_running_loop())
+    yield
+
+
+app = FastAPI(title="Omni Video Downloader", version="1.0.0", lifespan=lifespan)
+
+
+class InspectRequest(BaseModel):
+    url: str = Field(..., min_length=4, max_length=2048)
+    cookies_browser: Optional[str] = None
+    cookies_file_id: Optional[str] = None
+    speed_profile: str = DEFAULT_SPEED_PROFILE
+
+
+class DownloadRequest(BaseModel):
+    url: str = Field(..., min_length=4, max_length=2048)
+    quality_id: str = "best_4k60"
+    title: Optional[str] = None
+    thumbnail: Optional[str] = None
+    uploader: Optional[str] = None
+    extractor: Optional[str] = None
+    duration: Optional[float] = None
+    embed_subtitles: bool = False
+    subtitle_lang: str = "en"
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    cookies_browser: Optional[str] = None
+    cookies_file_id: Optional[str] = None
+    speed_profile: str = DEFAULT_SPEED_PROFILE
+
+
+class BatchDownloadRequest(BaseModel):
+    items: list[DownloadRequest] = Field(..., min_length=1, max_length=25)
+
+
+@app.get("/api/health")
+def health():
+    disk = get_disk_status()
+    return {
+        "ok": True,
+        "python": sys.version.split()[0],
+        "yt_dlp": yt_dlp.version.__version__,
+        "ffmpeg": bool(FFMPEG_PATH),
+        "js_runtimes": list(JS_RUNTIMES.keys()),
+        "downloads_dir": str(DOWNLOADS_DIR),
+        "disk": disk,
+        "free_human": format_bytes(disk["free_bytes"]),
+        "supported_browsers": sorted(SUPPORTED_BROWSERS),
+        "speed_profiles": SPEED_PROFILES,
+        "default_speed_profile": DEFAULT_SPEED_PROFILE,
+    }
+
+
+@app.post("/api/inspect")
+async def inspect_url(req: InspectRequest):
+    ok, clean_url_or_err = is_safe_http_url(req.url)
+    if not ok:
+        raise HTTPException(status_code=400, detail=clean_url_or_err)
+
+    try:
+        data = await asyncio.to_thread(
+            manager.inspect_url,
+            clean_url_or_err,
+            req.cookies_browser,
+            req.cookies_file_id,
+        )
+        return data
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {exc}") from exc
+
+
+@app.post("/api/download")
+def start_download(req: DownloadRequest):
+    ok, clean_url_or_err = is_safe_http_url(req.url)
+    if not ok:
+        raise HTTPException(status_code=400, detail=clean_url_or_err)
+
+    try:
+        job = manager.enqueue(
+            url=clean_url_or_err,
+            quality_id=req.quality_id,
+            title=req.title,
+            thumbnail=req.thumbnail,
+            uploader=req.uploader,
+            extractor=req.extractor,
+            duration=req.duration,
+            embed_subtitles=req.embed_subtitles,
+            subtitle_lang=req.subtitle_lang,
+            start_time=req.start_time,
+            end_time=req.end_time,
+            cookies_browser=req.cookies_browser,
+            cookies_file_id=req.cookies_file_id,
+            speed_profile=req.speed_profile,
+        )
+        return {"job": job}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/download/batch")
+def start_batch_download(req: BatchDownloadRequest):
+    created = []
+    errors = []
+    for item in req.items:
+        ok, clean_url_or_err = is_safe_http_url(item.url)
+        if not ok:
+            errors.append({"url": item.url, "error": clean_url_or_err})
+            continue
+        try:
+            job = manager.enqueue(
+                url=clean_url_or_err,
+                quality_id=item.quality_id,
+                title=item.title,
+                thumbnail=item.thumbnail,
+                uploader=item.uploader,
+                extractor=item.extractor,
+                duration=item.duration,
+                embed_subtitles=item.embed_subtitles,
+                subtitle_lang=item.subtitle_lang,
+                start_time=item.start_time,
+                end_time=item.end_time,
+                cookies_browser=item.cookies_browser,
+                cookies_file_id=item.cookies_file_id,
+                speed_profile=item.speed_profile,
+            )
+            created.append(job)
+        except ValueError as exc:
+            errors.append({"url": item.url, "error": str(exc)})
+    return {"jobs": created, "errors": errors}
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    return {"jobs": manager.list_jobs(), "disk": get_disk_status()}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    try:
+        return {"job": manager.cancel_job(job_id)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found.") from exc
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job(job_id: str):
+    try:
+        return {"job": manager.retry_job(job_id)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str, delete_file: bool = Query(default=False)):
+    try:
+        manager.delete_job(job_id, delete_file=delete_file)
+        return {"ok": True}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found.") from exc
+
+
+@app.post("/api/jobs/clear-finished")
+def clear_finished():
+    removed = manager.clear_finished()
+    return {"ok": True, "removed": removed}
+
+
+@app.get("/api/files/{job_id}")
+def serve_file(job_id: str):
+    """Stream completed video/audio straight from disk with HTTP Range support (handles 5hr+ files cleanly)."""
+    job = manager.get_job(job_id)
+    if not job or not job.get("filename"):
+        raise HTTPException(status_code=404, detail="File not found.")
+
+    safe_name = Path(job["filename"]).name
+    file_path = (DOWNLOADS_DIR / safe_name).resolve()
+    if file_path.parent != DOWNLOADS_DIR.resolve() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="File no longer exists on disk.")
+
+    return FileResponse(
+        path=str(file_path),
+        filename=safe_name,
+        media_type="application/octet-stream",
+    )
+
+
+@app.post("/api/files/{job_id}/reveal")
+def reveal_file(job_id: str):
+    """Reveal the downloaded file in macOS Finder."""
+    job = manager.get_job(job_id)
+    if not job or not job.get("filename"):
+        raise HTTPException(status_code=404, detail="File not found.")
+
+    safe_name = Path(job["filename"]).name
+    file_path = (DOWNLOADS_DIR / safe_name).resolve()
+    if file_path.parent != DOWNLOADS_DIR.resolve() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="File no longer exists on disk.")
+
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(file_path)])
+        elif sys.platform.startswith("linux"):
+            subprocess.Popen(["xdg-open", str(file_path.parent)])
+        elif sys.platform == "win32":
+            subprocess.Popen(["explorer", "/select,", str(file_path)])
+        return {"ok": True}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not open folder: {exc}") from exc
+
+
+@app.post("/api/open-downloads")
+def open_downloads_folder():
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(DOWNLOADS_DIR)])
+        elif sys.platform.startswith("linux"):
+            subprocess.Popen(["xdg-open", str(DOWNLOADS_DIR)])
+        elif sys.platform == "win32":
+            subprocess.Popen(["explorer", str(DOWNLOADS_DIR)])
+        return {"ok": True, "path": str(DOWNLOADS_DIR)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/cookies/upload")
+async def upload_cookies(file: UploadFile = File(...)):
+    """Upload a Netscape cookies.txt file for private or login-gated social media URLs."""
+    content = await file.read(2 * 1024 * 1024 + 1)
+    if len(content) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Cookies file is too large (max 2 MB).")
+    cookie_id = f"cookies_{uuid.uuid4().hex[:10]}.txt"
+    dest = COOKIES_DIR / cookie_id
+    dest.write_bytes(content)
+    return {"ok": True, "cookies_file_id": cookie_id, "name": file.filename or "cookies.txt"}
+
+
+@app.get("/api/thumbnail")
+async def proxy_thumbnail(url: str = Query(..., max_length=2048)):
+    """Proxy external social media thumbnails so hotlink-protected CDNs render cleanly."""
+    ok, clean_url = is_safe_http_url(url)
+    if not ok:
+        raise HTTPException(status_code=400, detail="Invalid thumbnail URL.")
+
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+            resp = await client.get(
+                clean_url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+                    )
+                },
+            )
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=404, detail="Thumbnail unavailable.")
+            ctype = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
+            if not ctype.startswith("image/"):
+                raise HTTPException(status_code=400, detail="Not an image.")
+            if len(resp.content) > 8 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Thumbnail too large.")
+            return Response(
+                content=resp.content,
+                media_type=ctype,
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=404, detail="Could not load thumbnail.")
+
+
+@app.get("/api/events")
+async def sse_events(request: Request):
+    """Real-time Server-Sent Events stream for live download progress updates."""
+    queue = manager.subscribe()
+
+    async def event_stream():
+        try:
+            init_payload = json.dumps(
+                {"type": "init", "jobs": manager.list_jobs(), "disk": get_disk_status()},
+                ensure_ascii=False,
+            )
+            yield f"data: {init_payload}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield f"data: {msg}\n\n"
+                except asyncio.TimeoutError:
+                    # Keepalive heartbeat
+                    yield ": ping\n\n"
+        finally:
+            manager.unsubscribe(queue)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# Mount static frontend cleanly at root
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def serve_index():
+    return FileResponse(str(STATIC_DIR / "index.html"))

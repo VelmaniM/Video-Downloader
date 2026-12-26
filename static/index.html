@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniDL — 4K 60fps Social Video Downloader</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%237c3aed'/%3E%3Cpath d='M32 14v26m-10-10 10 10 10-10M18 46h28' stroke='white' stroke-width='5' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="bg-orb orb-1" aria-hidden="true"></div>
+  <div class="bg-orb orb-2" aria-hidden="true"></div>
+  <div class="bg-orb orb-3" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Minimal Clean Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12" />
+            <path d="m7 10 5 5 5-5" />
+            <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+          </svg>
+        </div>
+        <h1 class="brand-name">Omni<span class="accent">DL</span></h1>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <section class="hero">
+        <h2 class="hero-title">Download <span class="gradient-text">any social video</span> in 4K 60fps.</h2>
+        <p class="hero-desc">
+          Paste any link from YouTube, Instagram, TikTok, X, Facebook, Reddit, Twitch, Vimeo &amp; more.
+          Auto-enhanced clarity, 60fps smooth quality, full-speed downloads — even 5+ hours.
+        </p>
+
+        <form class="url-card" id="inspectForm" autocomplete="off">
+          <div class="url-input-wrap">
+            <span class="platform-badge hidden" id="platformBadge"></span>
+            <input
+              type="url"
+              id="urlInput"
+              class="url-input"
+              placeholder="Paste any social media video or playlist link…"
+              required
+              aria-label="Video URL"
+            />
+            <button type="button" class="icon-btn" id="pasteBtn" title="Paste from clipboard">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+                <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+              </svg>
+              <span>Paste</span>
+            </button>
+            <button type="button" class="icon-btn ghost hidden" id="clearUrlBtn" title="Clear URL">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 6 6 18" /><path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
+          <button type="submit" class="primary-btn" id="inspectBtn">
+            <span class="btn-label">Analyze Link</span>
+            <span class="spinner hidden" id="inspectSpinner"></span>
+          </button>
+        </form>
+
+        <div class="platform-strip" aria-label="Supported platforms">
+          <span>YouTube</span>
+          <span>Instagram</span>
+          <span>TikTok</span>
+          <span>X / Twitter</span>
+          <span>Facebook</span>
+          <span>Reddit</span>
+          <span>Twitch</span>
+          <span>Vimeo</span>
+          <span>LinkedIn</span>
+          <span>+1,000 more</span>
+        </div>
+      </section>
+
+      <!-- Inline Error Alert -->
+      <div class="alert alert-error hidden" id="errorBox" role="alert">
+        <div class="alert-body">
+          <strong>Couldn't analyze that link</strong>
+          <p id="errorText"></p>
+        </div>
+        <button type="button" class="icon-btn ghost" id="dismissErrorBtn" aria-label="Dismiss error">✕</button>
+      </div>
+
+      <!-- Single Video Preview & Quality Picker -->
+      <section class="preview-card hidden" id="previewCard">
+        <div class="preview-top">
+          <div class="thumb-wrap">
+            <img id="previewThumb" src="" alt="Video thumbnail" />
+            <span class="thumb-badge duration" id="previewDuration">—</span>
+            <span class="thumb-badge live hidden" id="previewLive">LIVE</span>
+          </div>
+          <div class="preview-meta">
+            <div class="meta-badges">
+              <span class="tag tag-platform" id="previewPlatform">Video</span>
+              <span class="tag tag-enhance">4K 60fps Auto</span>
+            </div>
+            <h3 class="preview-title" id="previewTitle">—</h3>
+            <p class="preview-uploader" id="previewUploader">—</p>
+            <div class="preview-stats" id="previewStats"></div>
+          </div>
+        </div>
+
+        <!-- Tabs: Video / Audio -->
+        <div class="format-tabs" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="video" role="tab">
+            Video (MP4)
+          </button>
+          <button type="button" class="tab-btn" data-tab="audio" role="tab">
+            Audio Only
+          </button>
+        </div>
+
+        <div class="format-grid" id="formatGrid"></div>
+
+        <div class="preview-actions">
+          <div class="selected-summary" id="selectedSummary">Auto: 4K 60fps Enhanced</div>
+          <div class="download-controls">
+            <select id="speedProfile" class="speed-select" title="Download speed">
+              <option value="turbo" selected>⚡ Turbo Speed</option>
+              <option value="max">🚀 Max Fiber</option>
+              <option value="balanced">Balanced</option>
+            </select>
+            <button type="button" class="primary-btn lg" id="startDownloadBtn">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v12" />
+                <path d="m7 10 5 5 5-5" />
+                <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+              </svg>
+              <span>Download Now</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Playlist Preview Card -->
+      <section class="preview-card hidden" id="playlistCard">
+        <div class="playlist-head">
+          <div>
+            <span class="tag tag-platform" id="playlistPlatform">Playlist</span>
+            <h3 class="preview-title" id="playlistTitle">Playlist</h3>
+            <p class="preview-uploader" id="playlistMeta">—</p>
+          </div>
+          <div class="playlist-controls">
+            <select id="playlistQuality">
+              <option value="best_4k60">4K 60fps Enhanced (Auto)</option>
+              <option value="video_2160">4K Ultra HD (2160p)</option>
+              <option value="video_1080">1080p Full HD</option>
+              <option value="video_720">720p HD</option>
+              <option value="audio_m4a">Audio Only (M4A)</option>
+              <option value="audio_mp3_320">Audio Only (MP3 320k)</option>
+            </select>
+            <button type="button" class="secondary-btn" id="toggleSelectAllBtn">Select All</button>
+            <button type="button" class="primary-btn" id="downloadSelectedBtn">Download Selected</button>
+          </div>
+        </div>
+        <div class="playlist-list" id="playlistList"></div>
+      </section>
+
+      <!-- Live Downloads Section Below -->
+      <section class="queue-section" id="queueSection">
+        <div class="queue-header">
+          <div class="queue-title-wrap">
+            <h3>Downloads</h3>
+            <span class="count-badge" id="jobCountBadge">0</span>
+          </div>
+          <div class="queue-actions">
+            <button type="button" class="secondary-btn sm" id="openFolderBtn">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              <span>Open Folder</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="jobs-list" id="jobsList">
+          <div class="empty-state" id="emptyState">
+            <div class="empty-icon" aria-hidden="true">↓</div>
+            <p class="empty-title">No active downloads</p>
+            <p class="empty-desc">Paste a video link above — completed downloads save and clear automatically.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>© All Copyright Reserved by <strong>Velmani M</strong></p>
+    </footer>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

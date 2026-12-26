@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+import ipaddress
+import os
+import shutil
+import socket
+from pathlib import Path
+from typing import Optional
+from urllib.parse import urlparse
+
+# Base paths
+BASE_DIR = Path(__file__).resolve().parent.parent
+DOWNLOADS_DIR = BASE_DIR / "downloads"
+TEMP_DIR = DOWNLOADS_DIR / ".tmp"
+COOKIES_DIR = DOWNLOADS_DIR / ".cookies"
+JOBS_FILE = DOWNLOADS_DIR / ".jobs.json"
+STATIC_DIR = BASE_DIR / "static"
+
+for _d in (DOWNLOADS_DIR, TEMP_DIR, COOKIES_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+
+def init_ffmpeg_paths() -> tuple[Optional[str], Optional[str]]:
+    """Ensure static-ffmpeg binaries are on PATH and return (ffmpeg_path, ffprobe_path)."""
+    try:
+        import static_ffmpeg
+
+        static_ffmpeg.add_paths()
+    except Exception:
+        pass
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
+    return ffmpeg_path, ffprobe_path
+
+
+FFMPEG_PATH, FFPROBE_PATH = init_ffmpeg_paths()
+
+
+def detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Detect available JS runtimes (deno / node / bun) for yt-dlp EJS signature solving."""
+    runtimes: dict[str, dict[str, str]] = {}
+
+    candidate_bins = {
+        "deno": [
+            shutil.which("deno"),
+            str(Path.home() / ".deno" / "bin" / "deno"),
+        ],
+        "node": [
+            shutil.which("node"),
+            str(Path.home() / ".local" / "node" / "bin" / "node"),
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+        ],
+        "bun": [
+            shutil.which("bun"),
+            str(Path.home() / ".bun" / "bin" / "bun"),
+        ],
+    }
+
+    for name, paths in candidate_bins.items():
+        for p in paths:
+            if p and os.path.isfile(p) and os.access(p, os.X_OK):
+                runtimes[name] = {"path": p}
+                break
+
+    return runtimes
+
+
+JS_RUNTIMES = detect_js_runtimes()
+
+# Concurrency & resilience defaults tuned for full internet speed on 5hr+ & post-live videos
+MAX_CONCURRENT_DOWNLOADS = 2
+# Note: Do NOT set http_chunk_size globally — YouTube's DASH/post-live segment CDN
+# hangs/times out when Range headers are forced onto small segment requests.
+SPEED_PROFILES: dict[str, int] = {
+    "max": 24,       # Fiber / Gigabit — saturates fast connections (~15-25+ MB/s)
+    "turbo": 16,     # Default — fast & stable (~11-18 MB/s)
+    "balanced": 8,   # Moderate Wi-Fi (~5-8 MB/s)
+    "gentle": 2,     # Strict rate-limited sites
+}
+DEFAULT_SPEED_PROFILE = "turbo"
+CONCURRENT_FRAGMENTS = SPEED_PROFILES[DEFAULT_SPEED_PROFILE]
+DOWNLOAD_BUFFER_SIZE = 1024 * 1024  # 1 MB disk/socket buffer for high-speed streaming
+STALL_TIMEOUT_SECONDS = 25          # Auto-reconnect & resume if zero bytes arrive for 25s
+MAX_AUTO_RESUMES = 6                # Automatic stall/drop/rate-limit resume attempts per job
+MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # Require at least 512 MB free before starting
+SUPPORTED_BROWSERS = {"chrome", "safari", "firefox", "brave", "edge", "chromium", "opera"}
+
+
+def get_disk_status() -> dict[str, int | float]:
+    """Return disk space metrics for the downloads directory."""
+    usage = shutil.disk_usage(DOWNLOADS_DIR)
+    return {
+        "total_bytes": usage.total,
+        "used_bytes": usage.used,
+        "free_bytes": usage.free,
+        "free_gb": round(usage.free / (1024 ** 3), 2),
+    }
+
+
+def is_safe_http_url(raw_url: str) -> tuple[bool, str]:
+    """Validate that a URL is well-formed http(s) and does not point to private/local hosts."""
+    if not raw_url or not isinstance(raw_url, str):
+        return False, "Please paste a valid video URL."
+
+    url = raw_url.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False, "Only http:// and https:// URLs are supported."
+    if not parsed.netloc or not parsed.hostname:
+        return False, "The URL is missing a valid domain name."
+
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "0.0.0.0", "127.0.0.1", "::1") or host.endswith(".local"):
+        return False, "Local or internal network URLs are not allowed."
+
+    # Check literal IPs
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return False, "Private or internal IP addresses are not allowed."
+    except ValueError:
+        # Not a literal IP; resolve cautiously for SSRF protection
+        try:
+            addr_info = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for entry in addr_info:
+                ip = ipaddress.ip_address(entry[4][0])
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    return False, "This domain resolves to a private network address."
+        except socket.gaierror:
+            # DNS might fail transiently or require proxy; let yt-dlp report nicely if unreachable
+            pass
+
+    return True, url
+
+
+def format_bytes(num: Optional[float]) -> str:
+    if not num or num <= 0:
+        return "—"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    val = float(num)
+    for unit in units:
+        if val < 1024.0 or unit == units[-1]:
+            return f"{val:.1f} {unit}" if unit not in ("B", "KB") else f"{val:.0f} {unit}"
+        val /= 1024.0
+    return f"{val:.1f} TB"
+
+
+def format_duration(seconds: Optional[float]) -> str:
+    if seconds is None or seconds < 0:
+        return "—"
+    total = int(round(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:d}:{m:02d}:{s:02d}"
+    return f"{m:d}:{s:02d}"
+
+
+def parse_timestamp(value: Optional[str]) -> Optional[float]:
+    """Parse HH:MM:SS, MM:SS, or raw seconds into float seconds."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if ":" in raw:
+        parts = raw.split(":")
+        if len(parts) > 3:
+            raise ValueError(f"Invalid timestamp format: '{raw}'. Use HH:MM:SS or MM:SS.")
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError as exc:
+            raise ValueError(f"Invalid timestamp '{raw}'. Use numbers like 01:15:00.") from exc
+        if any(n < 0 for n in nums):
+            raise ValueError("Timestamps cannot be negative.")
+        if len(nums) == 3:
+            return nums[0] * 3600 + nums[1] * 60 + nums[2]
+        return nums[0] * 60 + nums[1]
+    try:
+        secs = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid timestamp '{raw}'. Use HH:MM:SS, MM:SS, or seconds.") from exc
+    if secs < 0:
+        raise ValueError("Timestamps cannot be negative.")
+    return secs
