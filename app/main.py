@@ -31,6 +31,7 @@ from .config import (
     format_bytes,
     get_default_cookiefile,
     get_disk_status,
+    get_js_runtime_status,
     is_safe_http_url,
 )
 from .downloader import manager
@@ -132,6 +133,7 @@ def health():
         "yt_dlp": yt_dlp.version.__version__,
         "ffmpeg": bool(FFMPEG_PATH),
         "js_runtimes": list(JS_RUNTIMES.keys()),
+        "js_runtime_details": get_js_runtime_status(),
         "downloads_dir": str(DOWNLOADS_DIR),
         "disk": disk,
         "free_human": format_bytes(disk["free_bytes"]),

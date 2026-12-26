@@ -395,10 +395,14 @@ def translate_error(raw: str) -> str:
 
     if "private video" in low or "video is private" in low:
         return "This video is private and cannot be downloaded."
+    if "live event has ended" in low:
+        return "This livestream has ended and is still being processed by the platform. Try again shortly."
     if "not a bot" in low or "sign in to confirm you're not a bot" in low or "sign in to confirm you\u2019re not a bot" in low:
         return "This video couldn't be accessed right now due to platform verification. Please try again later."
-    if "sign in to confirm" in low or "login required" in low or "log in" in low or ("cookies" in low and "sign in" in low):
+    if "only works when logged-in" in low or "sign in to confirm" in low or "login required" in low or "log in" in low or ("cookies" in low and "sign in" in low):
         return "This video requires sign-in on that platform and isn't publicly accessible."
+    if "no video formats found" in low:
+        return "No downloadable video formats were found for this link yet. Please try again in a moment."
     if "confirm your age" in low or "age-restricted" in low:
         return "This video is age-restricted and cannot be downloaded publicly."
     if "video unavailable" in low or "not available" in low or "has been removed" in low or "deleted" in low:
@@ -427,6 +431,17 @@ def translate_error(raw: str) -> str:
     # Strip leading "ERROR: " boilerplate for readability
     cleaned = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[^:]+:\s*)?", "", text).strip()
     return cleaned or "Download failed. Please verify the URL and try again."
+
+
+def _candidate_urls(url: str) -> list[str]:
+    """Return normalized fallback URLs (e.g. YouTube /live/<id> -> /watch?v=<id>)."""
+    urls = [url]
+    m = re.match(r"^https?://(?:www\.|m\.)?youtube\.com/live/([A-Za-z0-9_-]{6,})", url)
+    if m:
+        watch_url = f"https://www.youtube.com/watch?v={m.group(1)}"
+        if watch_url not in urls:
+            urls.append(watch_url)
+    return urls
 
 
 def _base_ydl_opts(
@@ -783,13 +798,28 @@ class DownloadManager:
             }
         )
 
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-        except DownloadError as exc:
-            raise ValueError(translate_error(str(exc))) from exc
-        except Exception as exc:
-            raise ValueError(translate_error(str(exc))) from exc
+        info = None
+        last_exc: Optional[Exception] = None
+        for idx, target_url in enumerate(_candidate_urls(url)):
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(target_url, download=False)
+                if info:
+                    break
+            except DownloadError as exc:
+                last_exc = exc
+                low = str(exc).lower()
+                if idx + 1 < len(_candidate_urls(url)) and (
+                    "live event has ended" in low or "no video formats found" in low
+                ):
+                    continue
+                raise ValueError(translate_error(str(exc))) from exc
+            except Exception as exc:
+                last_exc = exc
+                raise ValueError(translate_error(str(exc))) from exc
+
+        if not info and last_exc:
+            raise ValueError(translate_error(str(last_exc))) from last_exc
 
         if not info:
             raise ValueError("Could not extract any media information from that URL.")
@@ -1417,6 +1447,9 @@ class DownloadManager:
         try:
             info = None
             cur_frags = initial_frags
+            target_urls = _candidate_urls(job["url"])
+            url_idx = 0
+            force_fallback_fmt = False
             for attempt in range(MAX_AUTO_RESUMES + 1):
                 if cancel_event.is_set():
                     raise DownloadCancelled("Cancelled by user")
@@ -1427,8 +1460,11 @@ class DownloadManager:
                     stream_state["in_postprocess"] = False
 
                 try:
-                    with yt_dlp.YoutubeDL(build_opts(cur_frags, merge_fmt)) as ydl:
-                        info = ydl.extract_info(job["url"], download=True)
+                    run_opts = build_opts(cur_frags, merge_fmt)
+                    if force_fallback_fmt:
+                        run_opts["format"] = "bestvideo+bestaudio/best"
+                    with yt_dlp.YoutubeDL(run_opts) as ydl:
+                        info = ydl.extract_info(target_urls[url_idx], download=True)
                     break
                 except DownloadCancelled:
                     raise
@@ -1437,6 +1473,26 @@ class DownloadManager:
                         raise DownloadCancelled("Cancelled by user") from exc
 
                     msg_low = str(exc).lower()
+                    if (
+                        url_idx + 1 < len(target_urls)
+                        and ("live event has ended" in msg_low or "no video formats found" in msg_low)
+                    ):
+                        url_idx += 1
+                        continue
+                    if (
+                        not is_audio
+                        and not force_fallback_fmt
+                        and ("requested format is not available" in msg_low or "no video formats found" in msg_low)
+                        and attempt < MAX_AUTO_RESUMES
+                    ):
+                        force_fallback_fmt = True
+                        self._update(
+                            job_id,
+                            status="starting",
+                            phase="Adjusting format for best available stream…",
+                            force_persist=True,
+                        )
+                        continue
                     is_stall = isinstance(exc, DownloadStalled) or stall_event.is_set()
                     is_rate_limit = any(k in msg_low for k in ("429", "503", "too many requests", "service unavailable"))
                     is_transient = is_stall or is_rate_limit or any(

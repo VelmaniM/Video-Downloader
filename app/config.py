@@ -6,7 +6,7 @@ import os
 import shutil
 import socket
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 # Base paths
@@ -39,22 +39,25 @@ FFMPEG_PATH, FFPROBE_PATH = init_ffmpeg_paths()
 
 
 def detect_js_runtimes() -> dict[str, dict[str, str]]:
-    """Detect available JS runtimes (deno / node / bun) for yt-dlp EJS signature solving."""
+    """Detect supported JS runtimes (deno >= 2.3 / node >= 22 / bun) for yt-dlp EJS."""
     runtimes: dict[str, dict[str, str]] = {}
 
     candidate_bins = {
         "deno": [
             shutil.which("deno"),
+            "/usr/local/bin/deno",
+            "/root/.deno/bin/deno",
             str(Path.home() / ".deno" / "bin" / "deno"),
         ],
         "node": [
             shutil.which("node"),
-            str(Path.home() / ".local" / "node" / "bin" / "node"),
-            "/opt/homebrew/bin/node",
             "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+            str(Path.home() / ".local" / "node" / "bin" / "node"),
         ],
         "bun": [
             shutil.which("bun"),
+            "/usr/local/bin/bun",
             str(Path.home() / ".bun" / "bin" / "bun"),
         ],
     }
@@ -66,6 +69,29 @@ def detect_js_runtimes() -> dict[str, dict[str, str]]:
                 break
 
     return runtimes
+
+
+def get_js_runtime_status() -> dict[str, Any]:
+    """Return actual yt-dlp compatibility status for detected JS runtimes."""
+    try:
+        from yt_dlp.utils._jsruntime import BunJsRuntime, DenoJsRuntime, NodeJsRuntime
+
+        classes = {"deno": DenoJsRuntime, "node": NodeJsRuntime, "bun": BunJsRuntime}
+        details: dict[str, Any] = {}
+        for name, cfg in JS_RUNTIMES.items():
+            cls = classes.get(name)
+            if not cls:
+                continue
+            info = cls(cfg["path"]).info
+            if info:
+                details[name] = {
+                    "path": info.path,
+                    "version": info.version,
+                    "supported": bool(info.supported),
+                }
+        return details
+    except Exception:
+        return {}
 
 
 JS_RUNTIMES = detect_js_runtimes()
