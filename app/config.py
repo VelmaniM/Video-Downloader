@@ -87,6 +87,12 @@ STALL_TIMEOUT_SECONDS = 25          # Auto-reconnect & resume if zero bytes arri
 MAX_AUTO_RESUMES = 6                # Automatic stall/drop/rate-limit resume attempts per job
 MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # Require at least 512 MB free before starting
 SUPPORTED_BROWSERS = {"chrome", "safari", "firefox", "brave", "edge", "chromium", "opera"}
+IS_CLOUD_MODE = (
+    os.environ.get("OMNIDL_CLOUD_MODE", "").strip().lower() in ("1", "true", "yes")
+    or os.environ.get("RENDER", "").strip().lower() in ("1", "true", "yes")
+    or bool(os.environ.get("RAILWAY_ENVIRONMENT", "").strip())
+)
+FILE_RETENTION_SECONDS = max(300, int(os.environ.get("FILE_RETENTION_SECONDS", "1800")))
 ENV_COOKIE_FILE = COOKIES_DIR / ".env_cookies.txt"
 
 

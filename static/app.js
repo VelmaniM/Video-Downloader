@@ -11,13 +11,28 @@
     cookiesFileId: localStorage.getItem("omnidl_cookies_id") || null,
     cookiesName: localStorage.getItem("omnidl_cookies_name") || null,
     serverCookiesConfigured: false,
+    cloudMode: false,
   };
 
   function syncCookiesUI() {
+    const headerActions = document.querySelector(".header-actions");
     const btn = $("cookiesBtn");
     const label = $("cookiesBtnLabel");
     const clearBtn = $("clearCookiesBtn");
+    const openFolderBtn = $("openFolderBtn");
+
+    if (openFolderBtn) {
+      openFolderBtn.classList.toggle("hidden", state.cloudMode);
+    }
+
     if (!btn || !label || !clearBtn) return;
+
+    // In cloud mode with server cookies configured, keep the header spotless for public visitors
+    if (state.cloudMode && state.serverCookiesConfigured && !state.cookiesFileId) {
+      headerActions?.classList.add("hidden");
+      return;
+    }
+    headerActions?.classList.remove("hidden");
 
     if (state.cookiesFileId) {
       btn.classList.add("active");
@@ -73,12 +88,14 @@
     toast("Cookies removed", "info");
   });
 
-  fetch("/api/health")
+  const healthReady = fetch("/api/health")
     .then((r) => (r.ok ? r.json() : null))
     .then((d) => {
       if (d) {
         state.serverCookiesConfigured = Boolean(d.cookies_configured);
+        state.cloudMode = Boolean(d.cloud_mode);
         syncCookiesUI();
+        renderJobs();
       }
     })
     .catch(() => {});
@@ -131,7 +148,7 @@
   function showError(msg) {
     $("errorText").textContent = msg;
     const isAuthError = /cookies|sign-in|sign in|login|verification/i.test(String(msg || ""));
-    $("errorCookieAction")?.classList.toggle("hidden", !isAuthError);
+    $("errorCookieAction")?.classList.toggle("hidden", !isAuthError || state.serverCookiesConfigured);
     $("errorBox").classList.remove("hidden");
   }
   function hideError() {
@@ -155,8 +172,9 @@
 
     toast(`Saved: ${job.title}`, "ok");
 
-    // Remove cleanly from the active list after showing confirmation briefly
-    // (keeps the actual video file safely on disk!)
+    // In local mode, auto-remove after saving (keeps file on disk).
+    // In cloud mode, keep Save button visible briefly and auto-remove after 30s so large downloads never race!
+    const removeDelay = state.cloudMode ? 30000 : 2200;
     setTimeout(async () => {
       try {
         await fetch(`/api/jobs/${encodeURIComponent(job.id)}`, { method: "DELETE" });
@@ -165,7 +183,7 @@
       }
       state.jobs.delete(job.id);
       renderJobs();
-    }, 2200);
+    }, removeDelay);
   }
 
   // URL Input helpers
@@ -517,7 +535,7 @@
                 <div class="job-metrics">${metrics.map((m) => `<span>${escapeHtml(m)}</span>`).join("")}</div>
                 <div class="job-btns">
                   ${isDone && j.file_exists ? `<a class="secondary-btn sm success" href="/api/files/${encodeURIComponent(j.id)}" download>Save</a>` : ""}
-                  ${isDone && j.file_exists ? `<button type="button" class="secondary-btn sm" data-action="reveal" data-id="${escapeHtml(j.id)}">Open</button>` : ""}
+                  ${isDone && j.file_exists && !state.cloudMode ? `<button type="button" class="secondary-btn sm" data-action="reveal" data-id="${escapeHtml(j.id)}">Open</button>` : ""}
                   ${isActive ? `<button type="button" class="secondary-btn sm danger" data-action="cancel" data-id="${escapeHtml(j.id)}">Cancel</button>` : ""}
                   ${canRetry ? `<button type="button" class="secondary-btn sm" data-action="retry" data-id="${escapeHtml(j.id)}">Resume</button>` : ""}
                   ${!isActive ? `<button type="button" class="secondary-btn sm danger" data-action="delete" data-id="${escapeHtml(j.id)}">Remove</button>` : ""}
@@ -606,5 +624,6 @@
     };
   }
 
-  connectSSE();
+  // Wait for /api/health first so session cookie is guaranteed before opening EventSource
+  healthReady.finally(() => connectSSE());
 })();

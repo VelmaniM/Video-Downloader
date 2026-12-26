@@ -658,7 +658,7 @@ class DownloadManager:
         self._executor = ThreadPoolExecutor(
             max_workers=MAX_CONCURRENT_DOWNLOADS, thread_name_prefix="omni-dl"
         )
-        self._subscribers: set[asyncio.Queue[str]] = set()
+        self._subscribers: dict[asyncio.Queue[str], Optional[str]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_persist = 0.0
         self._load_jobs()
@@ -666,24 +666,35 @@ class DownloadManager:
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
-    def subscribe(self) -> asyncio.Queue[str]:
+    @staticmethod
+    def _public_job(job: dict[str, Any]) -> dict[str, Any]:
+        """Strip internal/sensitive fields before sending job state to clients."""
+        return {
+            k: v for k, v in job.items()
+            if k not in ("owner_id", "cookies_file_id", "cookies_browser")
+        }
+
+    def subscribe(self, owner_id: Optional[str] = None) -> asyncio.Queue[str]:
         q: asyncio.Queue[str] = asyncio.Queue(maxsize=200)
         with self._lock:
-            self._subscribers.add(q)
+            self._subscribers[q] = owner_id
         return q
 
     def unsubscribe(self, q: asyncio.Queue[str]) -> None:
         with self._lock:
-            self._subscribers.discard(q)
+            self._subscribers.pop(q, None)
 
     def _emit_job_update(self, job: dict[str, Any], force_persist: bool = False) -> None:
-        snapshot = dict(job)
+        job_owner = job.get("owner_id")
+        snapshot = self._public_job(job)
         payload = json.dumps({"type": "job", "job": snapshot}, ensure_ascii=False)
         loop = self._loop
         if loop and not loop.is_closed():
             with self._lock:
-                subs = list(self._subscribers)
-            for q in subs:
+                subs = list(self._subscribers.items())
+            for q, sub_owner in subs:
+                if sub_owner is not None and job_owner != sub_owner:
+                    continue
                 def _put(queue: asyncio.Queue[str] = q, msg: str = payload) -> None:
                     try:
                         queue.put_nowait(msg)
@@ -732,19 +743,28 @@ class DownloadManager:
         except Exception:
             pass
 
-    def list_jobs(self) -> list[dict[str, Any]]:
+    def list_jobs(self, owner_id: Optional[str] = None) -> list[dict[str, Any]]:
         with self._lock:
-            items = [dict(j) for j in self._jobs.values()]
+            items = [
+                dict(j) for j in self._jobs.values()
+                if owner_id is None or j.get("owner_id") == owner_id
+            ]
+        public_items = []
         for item in items:
             if item.get("status") == "completed" and item.get("filename"):
                 item["file_exists"] = (DOWNLOADS_DIR / item["filename"]).is_file()
-        items.sort(key=lambda j: j.get("created_at", 0), reverse=True)
-        return items
+            public_items.append(self._public_job(item))
+        public_items.sort(key=lambda j: j.get("created_at", 0), reverse=True)
+        return public_items
 
-    def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
+    def get_job(self, job_id: str, owner_id: Optional[str] = None) -> Optional[dict[str, Any]]:
         with self._lock:
             j = self._jobs.get(job_id)
-            return dict(j) if j else None
+            if not j:
+                return None
+            if owner_id is not None and j.get("owner_id") != owner_id:
+                return None
+            return dict(j)
 
     def inspect_url(
         self,
@@ -868,6 +888,7 @@ class DownloadManager:
         cookies_browser: Optional[str] = None,
         cookies_file_id: Optional[str] = None,
         speed_profile: str = DEFAULT_SPEED_PROFILE,
+        owner_id: Optional[str] = None,
         existing_job_id: Optional[str] = None,
     ) -> dict[str, Any]:
         # Validate optional trim range early
@@ -903,6 +924,7 @@ class DownloadManager:
             "end_sec": end_sec,
             "cookies_browser": cookies_browser,
             "cookies_file_id": cookies_file_id,
+            "owner_id": owner_id,
             "status": "queued",
             "phase": "Queued — waiting for slot…",
             "progress": 0.0,
@@ -932,14 +954,14 @@ class DownloadManager:
 
         self._emit_job_update(job, force_persist=True)
         self._executor.submit(self._run_download, job_id, cancel_event)
-        return dict(job)
+        return self._public_job(job)
 
-    def retry_job(self, job_id: str) -> dict[str, Any]:
-        old = self.get_job(job_id)
+    def retry_job(self, job_id: str, owner_id: Optional[str] = None) -> dict[str, Any]:
+        old = self.get_job(job_id, owner_id=owner_id)
         if not old:
             raise KeyError("Download job not found.")
         if old.get("status") in ("queued", "starting", "downloading", "processing"):
-            return old
+            return self._public_job(old)
         # Keep the SAME job_id so yt-dlp resumes any existing .part file inside TEMP_DIR/job_id!
         return self.enqueue(
             url=old["url"],
@@ -956,13 +978,14 @@ class DownloadManager:
             cookies_browser=old.get("cookies_browser"),
             cookies_file_id=old.get("cookies_file_id"),
             speed_profile=old.get("speed_profile", DEFAULT_SPEED_PROFILE),
+            owner_id=old.get("owner_id"),
             existing_job_id=job_id,
         )
 
-    def cancel_job(self, job_id: str) -> dict[str, Any]:
+    def cancel_job(self, job_id: str, owner_id: Optional[str] = None) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or (owner_id is not None and job.get("owner_id") != owner_id):
                 raise KeyError("Download job not found.")
             ev = self._cancel_flags.get(job_id)
             if ev:
@@ -973,12 +996,12 @@ class DownloadManager:
                 job["speed_human"] = "—"
                 job["eta_human"] = "—"
                 self._emit_job_update(job, force_persist=True)
-            return dict(job)
+            return self._public_job(job)
 
-    def delete_job(self, job_id: str, delete_file: bool = False) -> None:
+    def delete_job(self, job_id: str, delete_file: bool = False, owner_id: Optional[str] = None) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or (owner_id is not None and job.get("owner_id") != owner_id):
                 raise KeyError("Download job not found.")
             ev = self._cancel_flags.pop(job_id, None)
             if ev:
@@ -1000,11 +1023,12 @@ class DownloadManager:
 
         self._persist_jobs()
 
-    def clear_finished(self) -> int:
+    def clear_finished(self, owner_id: Optional[str] = None) -> int:
         with self._lock:
             to_remove = [
                 jid for jid, j in self._jobs.items()
                 if j.get("status") in ("completed", "failed", "cancelled")
+                and (owner_id is None or j.get("owner_id") == owner_id)
             ]
             for jid in to_remove:
                 self._jobs.pop(jid, None)
@@ -1014,6 +1038,70 @@ class DownloadManager:
                     shutil.rmtree(job_tmp, ignore_errors=True)
         self._persist_jobs()
         return len(to_remove)
+
+    def cleanup_expired(self, max_age_seconds: int) -> int:
+        """Delete old finished jobs, downloaded files, and orphan temp dirs (for cloud hosting)."""
+        now = time.time()
+        removed = 0
+        referenced_files: set[str] = set()
+        active_ids: set[str] = set()
+        expired_jobs: list[tuple[str, Optional[str]]] = []
+
+        with self._lock:
+            for jid, j in list(self._jobs.items()):
+                status = j.get("status")
+                if status in ("queued", "starting", "downloading", "processing"):
+                    active_ids.add(jid)
+                    if j.get("filename"):
+                        referenced_files.add(Path(j["filename"]).name)
+                    continue
+                ref_ts = float(j.get("finished_at") or j.get("created_at") or now)
+                if (now - ref_ts) >= max_age_seconds:
+                    expired_jobs.append((jid, j.get("filename")))
+                    self._jobs.pop(jid, None)
+                    self._cancel_flags.pop(jid, None)
+                    removed += 1
+                elif j.get("filename"):
+                    referenced_files.add(Path(j["filename"]).name)
+
+        for jid, fname in expired_jobs:
+            job_tmp = (TEMP_DIR / jid).resolve()
+            if job_tmp.parent == TEMP_DIR.resolve() and job_tmp.exists():
+                shutil.rmtree(job_tmp, ignore_errors=True)
+            if fname:
+                target = (DOWNLOADS_DIR / Path(fname).name).resolve()
+                if target.parent == DOWNLOADS_DIR.resolve() and target.is_file():
+                    try:
+                        target.unlink()
+                    except OSError:
+                        pass
+
+        # Sweep orphan files directly in DOWNLOADS_DIR older than max_age_seconds
+        try:
+            for p in DOWNLOADS_DIR.iterdir():
+                if not p.is_file() or p.name.startswith("."):
+                    continue
+                if p.name in referenced_files:
+                    continue
+                if (now - p.stat().st_mtime) >= max_age_seconds:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+        except OSError:
+            pass
+
+        # Sweep orphan temp dirs
+        try:
+            for d in TEMP_DIR.iterdir():
+                if not d.is_dir() or d.name in active_ids:
+                    continue
+                if (now - d.stat().st_mtime) >= max_age_seconds:
+                    shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+
+        if expired_jobs:
+            self._persist_jobs()
+        return removed
 
     def _update(self, job_id: str, force_persist: bool = False, **fields: Any) -> None:
         with self._lock:

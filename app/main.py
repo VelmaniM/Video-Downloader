@@ -22,6 +22,8 @@ from .config import (
     DEFAULT_SPEED_PROFILE,
     DOWNLOADS_DIR,
     FFMPEG_PATH,
+    FILE_RETENTION_SECONDS,
+    IS_CLOUD_MODE,
     JS_RUNTIMES,
     SPEED_PROFILES,
     STATIC_DIR,
@@ -34,13 +36,63 @@ from .config import (
 from .downloader import manager
 
 
+UID_COOKIE_NAME = "omnidl_uid"
+
+
+async def _cleanup_loop() -> None:
+    """Periodically sweep expired downloads & temp dirs in cloud mode."""
+    while True:
+        await asyncio.sleep(300)
+        try:
+            await asyncio.to_thread(manager.cleanup_expired, FILE_RETENTION_SECONDS)
+        except Exception:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     manager.attach_loop(asyncio.get_running_loop())
-    yield
+    cleanup_task = asyncio.create_task(_cleanup_loop()) if IS_CLOUD_MODE else None
+    try:
+        yield
+    finally:
+        if cleanup_task is not None:
+            cleanup_task.cancel()
 
 
 app = FastAPI(title="Omni Video Downloader", version="1.0.0", lifespan=lifespan)
+
+
+def _get_owner_id(request: Request) -> Optional[str]:
+    if not IS_CLOUD_MODE:
+        return None
+    uid = (request.cookies.get(UID_COOKIE_NAME) or "").strip()
+    if uid and uid.isalnum() and 8 <= len(uid) <= 64:
+        return uid
+    return getattr(request.state, "omnidl_uid", None)
+
+
+@app.middleware("http")
+async def ensure_session_cookie(request: Request, call_next):
+    existing = (request.cookies.get(UID_COOKIE_NAME) or "").strip()
+    valid = existing if (existing and existing.isalnum() and 8 <= len(existing) <= 64) else None
+    new_uid = None
+    if valid:
+        request.state.omnidl_uid = valid
+    else:
+        new_uid = uuid.uuid4().hex
+        request.state.omnidl_uid = new_uid
+    response = await call_next(request)
+    if new_uid and not request.url.path.startswith("/static/"):
+        response.set_cookie(
+            key=UID_COOKIE_NAME,
+            value=new_uid,
+            max_age=60 * 60 * 24 * 90,
+            httponly=True,
+            samesite="lax",
+            secure=IS_CLOUD_MODE,
+        )
+    return response
 
 
 class InspectRequest(BaseModel):
@@ -87,6 +139,7 @@ def health():
         "speed_profiles": SPEED_PROFILES,
         "default_speed_profile": DEFAULT_SPEED_PROFILE,
         "cookies_configured": get_default_cookiefile() is not None,
+        "cloud_mode": IS_CLOUD_MODE,
     }
 
 
@@ -111,7 +164,7 @@ async def inspect_url(req: InspectRequest):
 
 
 @app.post("/api/download")
-def start_download(req: DownloadRequest):
+def start_download(req: DownloadRequest, request: Request):
     ok, clean_url_or_err = is_safe_http_url(req.url)
     if not ok:
         raise HTTPException(status_code=400, detail=clean_url_or_err)
@@ -129,9 +182,10 @@ def start_download(req: DownloadRequest):
             subtitle_lang=req.subtitle_lang,
             start_time=req.start_time,
             end_time=req.end_time,
-            cookies_browser=req.cookies_browser,
+            cookies_browser=None if IS_CLOUD_MODE else req.cookies_browser,
             cookies_file_id=req.cookies_file_id,
             speed_profile=req.speed_profile,
+            owner_id=_get_owner_id(request),
         )
         return {"job": job}
     except ValueError as exc:
@@ -139,7 +193,8 @@ def start_download(req: DownloadRequest):
 
 
 @app.post("/api/download/batch")
-def start_batch_download(req: BatchDownloadRequest):
+def start_batch_download(req: BatchDownloadRequest, request: Request):
+    owner_id = _get_owner_id(request)
     created = []
     errors = []
     for item in req.items:
@@ -160,9 +215,10 @@ def start_batch_download(req: BatchDownloadRequest):
                 subtitle_lang=item.subtitle_lang,
                 start_time=item.start_time,
                 end_time=item.end_time,
-                cookies_browser=item.cookies_browser,
+                cookies_browser=None if IS_CLOUD_MODE else item.cookies_browser,
                 cookies_file_id=item.cookies_file_id,
                 speed_profile=item.speed_profile,
+                owner_id=owner_id,
             )
             created.append(job)
         except ValueError as exc:
@@ -171,22 +227,22 @@ def start_batch_download(req: BatchDownloadRequest):
 
 
 @app.get("/api/jobs")
-def list_jobs():
-    return {"jobs": manager.list_jobs(), "disk": get_disk_status()}
+def list_jobs(request: Request):
+    return {"jobs": manager.list_jobs(owner_id=_get_owner_id(request)), "disk": get_disk_status()}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-def cancel_job(job_id: str):
+def cancel_job(job_id: str, request: Request):
     try:
-        return {"job": manager.cancel_job(job_id)}
+        return {"job": manager.cancel_job(job_id, owner_id=_get_owner_id(request))}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found.") from exc
 
 
 @app.post("/api/jobs/{job_id}/retry")
-def retry_job(job_id: str):
+def retry_job(job_id: str, request: Request):
     try:
-        return {"job": manager.retry_job(job_id)}
+        return {"job": manager.retry_job(job_id, owner_id=_get_owner_id(request))}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found.") from exc
     except ValueError as exc:
@@ -194,24 +250,24 @@ def retry_job(job_id: str):
 
 
 @app.delete("/api/jobs/{job_id}")
-def delete_job(job_id: str, delete_file: bool = Query(default=False)):
+def delete_job(job_id: str, request: Request, delete_file: bool = Query(default=False)):
     try:
-        manager.delete_job(job_id, delete_file=delete_file)
+        manager.delete_job(job_id, delete_file=delete_file, owner_id=_get_owner_id(request))
         return {"ok": True}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found.") from exc
 
 
 @app.post("/api/jobs/clear-finished")
-def clear_finished():
-    removed = manager.clear_finished()
+def clear_finished(request: Request):
+    removed = manager.clear_finished(owner_id=_get_owner_id(request))
     return {"ok": True, "removed": removed}
 
 
 @app.get("/api/files/{job_id}")
-def serve_file(job_id: str):
+def serve_file(job_id: str, request: Request):
     """Stream completed video/audio straight from disk with HTTP Range support (handles 5hr+ files cleanly)."""
-    job = manager.get_job(job_id)
+    job = manager.get_job(job_id, owner_id=_get_owner_id(request))
     if not job or not job.get("filename"):
         raise HTTPException(status_code=404, detail="File not found.")
 
@@ -224,13 +280,16 @@ def serve_file(job_id: str):
         path=str(file_path),
         filename=safe_name,
         media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
 @app.post("/api/files/{job_id}/reveal")
-def reveal_file(job_id: str):
-    """Reveal the downloaded file in macOS Finder."""
-    job = manager.get_job(job_id)
+def reveal_file(job_id: str, request: Request):
+    """Reveal the downloaded file in macOS Finder (local mode only)."""
+    if IS_CLOUD_MODE:
+        raise HTTPException(status_code=403, detail="Opening server folder is disabled in web mode.")
+    job = manager.get_job(job_id, owner_id=_get_owner_id(request))
     if not job or not job.get("filename"):
         raise HTTPException(status_code=404, detail="File not found.")
 
@@ -253,6 +312,8 @@ def reveal_file(job_id: str):
 
 @app.post("/api/open-downloads")
 def open_downloads_folder():
+    if IS_CLOUD_MODE:
+        raise HTTPException(status_code=403, detail="Opening server folder is disabled in web mode.")
     try:
         if sys.platform == "darwin":
             subprocess.Popen(["open", str(DOWNLOADS_DIR)])
@@ -343,13 +404,14 @@ async def proxy_thumbnail(url: str = Query(..., max_length=2048)):
 
 @app.get("/api/events")
 async def sse_events(request: Request):
-    """Real-time Server-Sent Events stream for live download progress updates."""
-    queue = manager.subscribe()
+    """Real-time Server-Sent Events stream scoped to the current user session."""
+    owner_id = _get_owner_id(request)
+    queue = manager.subscribe(owner_id=owner_id)
 
     async def event_stream():
         try:
             init_payload = json.dumps(
-                {"type": "init", "jobs": manager.list_jobs(), "disk": get_disk_status()},
+                {"type": "init", "jobs": manager.list_jobs(owner_id=owner_id), "disk": get_disk_status()},
                 ensure_ascii=False,
             )
             yield f"data: {init_payload}\n\n"
