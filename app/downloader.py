@@ -486,19 +486,116 @@ def _should_try_fallback(err_text: str) -> bool:
     return any(t in low for t in triggers)
 
 
+def _merge_extractor_args(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """Deep-merge yt-dlp extractor_args dicts without dropping sibling keys."""
+    merged: dict[str, Any] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (base or {}).items()}
+    for ie_key, val in (extra or {}).items():
+        if isinstance(val, dict) and isinstance(merged.get(ie_key), dict):
+            sub = dict(merged[ie_key])
+            sub.update(val)
+            merged[ie_key] = sub
+        else:
+            merged[ie_key] = dict(val) if isinstance(val, dict) else val
+    return merged
+
+
 def _youtube_strategies(
     url: str,
     *,
     has_cookies: bool,
     preferred: Optional[str] = None,
+    for_inspect: bool = False,
 ) -> list[tuple[str, str, bool, dict[str, Any]]]:
     """Return ordered (label, target_url, use_cookies, extra_ydl_opts) strategies optimized for speed."""
     candidates = _candidate_urls(url)
     watch_url = candidates[0]
 
     strategies: list[tuple[str, str, bool, dict[str, Any]]] = []
+    if for_inspect:
+        # Fast inspect path: skip heavy QuickJS player deciphering & POT fetches so formats return in ~1-3s!
+        if has_cookies:
+            strategies.append(
+                (
+                    "default_cookies_nojs",
+                    watch_url,
+                    True,
+                    {
+                        "extractor_args": {"youtube": {"player_skip": ["js"], "fetch_pot": ["never"]}},
+                        "_use_pot": False,
+                        "_skip_js": True,
+                    },
+                )
+            )
+            strategies.append(
+                (
+                    "tv_cookies_nojs",
+                    watch_url,
+                    True,
+                    {
+                        "extractor_args": {
+                            "youtube": {"player_client": ["tv"], "player_skip": ["js"], "fetch_pot": ["never"]}
+                        },
+                        "_use_pot": False,
+                        "_skip_js": True,
+                    },
+                )
+            )
+            strategies.append(
+                (
+                    "mweb_cookies_nojs",
+                    watch_url,
+                    True,
+                    {
+                        "extractor_args": {
+                            "youtube": {"player_client": ["mweb"], "player_skip": ["js"], "fetch_pot": ["never"]}
+                        },
+                        "_use_pot": False,
+                        "_skip_js": True,
+                    },
+                )
+            )
+        strategies.append(
+            (
+                "android_vr_nojs",
+                watch_url,
+                False,
+                {
+                    "extractor_args": {
+                        "youtube": {"player_client": ["android_vr"], "player_skip": ["js"], "fetch_pot": ["never"]}
+                    },
+                    "_use_pot": False,
+                    "_skip_js": True,
+                },
+            )
+        )
+        strategies.append(
+            (
+                "visionos_nojs",
+                watch_url,
+                False,
+                {
+                    "extractor_args": {
+                        "youtube": {"player_client": ["visionos"], "player_skip": ["js"], "fetch_pot": ["never"]}
+                    },
+                    "_use_pot": False,
+                    "_skip_js": True,
+                },
+            )
+        )
+        if has_cookies:
+            strategies.append(
+                (
+                    "default_cookies_full",
+                    watch_url,
+                    True,
+                    {"_use_pot": False, "_skip_js": False},
+                )
+            )
+        return strategies
+
+    # Download path: full JS deciphering (needed for playable/downloadable signed stream URLs)
     if has_cookies:
-        # Try fast mobile/TV clients first (minimal JS challenge overhead on low-CPU containers)
+        strategies.append(("default_cookies", watch_url, True, {"_use_pot": False}))
         strategies.append(
             (
                 "tv_cookies_fast",
@@ -509,28 +606,13 @@ def _youtube_strategies(
         )
         strategies.append(
             (
-                "default_cookies",
-                watch_url,
-                True,
-                {"_use_pot": False},
-            )
-        )
-        strategies.append(
-            (
                 "mweb_safari_cookies",
                 watch_url,
                 True,
                 {"extractor_args": {"youtube": {"player_client": ["mweb", "web_safari"]}}, "_use_pot": False},
             )
         )
-        strategies.append(
-            (
-                "default_pot_cookies",
-                watch_url,
-                True,
-                {"_use_pot": True},
-            )
-        )
+        strategies.append(("default_pot_cookies", watch_url, True, {"_use_pot": True}))
     else:
         strategies.append(("default", watch_url, False, {"_use_pot": False}))
         strategies.append(("default_pot", watch_url, False, {"_use_pot": True}))
@@ -620,6 +702,10 @@ def _base_ydl_opts(
     if use_pot and POT_SERVER_URL:
         ea = opts.setdefault("extractor_args", {})
         ea.setdefault("youtubepot-bgutilhttp", {})["base_url"] = [POT_SERVER_URL]
+    else:
+        # Explicitly disable auto-loaded POT plugins unless a fallback strategy requests them
+        ea = opts.setdefault("extractor_args", {})
+        ea.setdefault("youtube", {})["fetch_pot"] = ["never"]
 
     if JS_RUNTIMES:
         opts["js_runtimes"] = JS_RUNTIMES
@@ -974,6 +1060,7 @@ class DownloadManager:
                 url,
                 has_cookies=has_cookies,
                 preferred=self._last_yt_strategy,
+                for_inspect=True,
             )
         else:
             strategies = [("default", url, has_cookies, {"_use_pot": False})]
@@ -985,7 +1072,7 @@ class DownloadManager:
         last_exc: Optional[Exception] = None
         attempt_log: list[dict[str, Any]] = []
         started_all = time.monotonic()
-        budget_s = 32.0 if IS_CLOUD_MODE else 60.0
+        budget_s = 28.0 if IS_CLOUD_MODE else 60.0
 
         with self._inspect_sem:
             try:
@@ -996,6 +1083,7 @@ class DownloadManager:
                     tmp_cookie: Optional[Path] = None
                     t0 = time.monotonic()
                     use_pot = bool(extra_opts.get("_use_pot", False))
+                    skip_js = bool(extra_opts.get("_skip_js", False))
                     try:
                         if use_cookies and not cookies_file_id and not cookies_browser and default_cookie is not None:
                             tmp_cookie = _make_temp_cookie_copy(default_cookie)
@@ -1019,20 +1107,32 @@ class DownloadManager:
                                 "socket_timeout": 10 if IS_CLOUD_MODE else 15,
                             }
                         )
-                        # Merge extractor_args so POT provider settings are never clobbered
+                        if skip_js:
+                            opts["js_runtimes"] = {}
+                        # Deep-merge extractor_args so youtube & POT keys are preserved cleanly
                         if "extractor_args" in extra_opts:
-                            merged_ea = dict(opts.get("extractor_args") or {})
-                            merged_ea.update(extra_opts["extractor_args"])
-                            opts["extractor_args"] = merged_ea
+                            opts["extractor_args"] = _merge_extractor_args(
+                                opts.get("extractor_args") or {},
+                                extra_opts["extractor_args"],
+                            )
                         for k, v in extra_opts.items():
-                            if k not in ("extractor_args", "_use_pot"):
+                            if k not in ("extractor_args", "_use_pot", "_skip_js"):
                                 opts[k] = v
                         with yt_dlp.YoutubeDL(opts) as ydl:
                             info = ydl.extract_info(target_url, download=False)
                         elapsed_ms = int((time.monotonic() - t0) * 1000)
                         if info:
+                            # If no-JS inspect returned a video with zero formats, keep trying for a strategy with formats
+                            if (
+                                info.get("_type") != "playlist"
+                                and not (info.get("formats") or [])
+                                and idx + 1 < len(strategies)
+                            ):
+                                attempt_log.append({"strategy": label, "ok": False, "ms": elapsed_ms, "error": "empty_formats"})
+                                info = None
+                                continue
                             winning_strategy = label
-                            if is_yt:
+                            if is_yt and not label.endswith("_full"):
                                 self._last_yt_strategy = label
                             attempt_log.append({"strategy": label, "ok": True, "ms": elapsed_ms})
                             print(
@@ -1719,11 +1819,12 @@ class DownloadManager:
             )
             if extra_opts:
                 if "extractor_args" in extra_opts:
-                    merged_ea = dict(opts.get("extractor_args") or {})
-                    merged_ea.update(extra_opts["extractor_args"])
-                    opts["extractor_args"] = merged_ea
+                    opts["extractor_args"] = _merge_extractor_args(
+                        opts.get("extractor_args") or {},
+                        extra_opts["extractor_args"],
+                    )
                 for k, v in extra_opts.items():
-                    if k not in ("extractor_args", "_use_pot"):
+                    if k not in ("extractor_args", "_use_pot", "_skip_js"):
                         opts[k] = v
             if not is_audio:
                 opts["merge_output_format"] = container
@@ -1752,6 +1853,7 @@ class DownloadManager:
                     job["url"],
                     has_cookies=has_cookies,
                     preferred=job.get("client_strategy"),
+                    for_inspect=False,
                 )
             else:
                 dl_strategies = [("default", job["url"], has_cookies, {})]
