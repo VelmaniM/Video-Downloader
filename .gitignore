@@ -25,8 +25,9 @@ cookies.txt
 .env
 .env.*
 
-# macOS / editor files
+# macOS / editor / deployment metadata
 .DS_Store
 .vscode/
 .idea/
+.vercel/
 *.log

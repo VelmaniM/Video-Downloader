@@ -13,11 +13,14 @@ from typing import Optional
 import httpx
 import yt_dlp
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .config import (
+    ALLOWED_ORIGINS,
+    ALLOWED_ORIGIN_REGEX,
     COOKIES_DIR,
     DEFAULT_SPEED_PROFILE,
     DOWNLOADS_DIR,
@@ -38,6 +41,14 @@ from .downloader import manager
 
 
 UID_COOKIE_NAME = "omnidl_uid"
+UID_HEADER_NAME = "X-OmniDL-Client-Id"
+
+
+def _sanitize_uid(raw: Optional[str]) -> Optional[str]:
+    uid = (raw or "").strip()
+    if uid and uid.isalnum() and 8 <= len(uid) <= 64:
+        return uid
+    return None
 
 
 async def _cleanup_loop() -> None:
@@ -67,16 +78,24 @@ app = FastAPI(title="Omni Video Downloader", version="1.0.0", lifespan=lifespan)
 def _get_owner_id(request: Request) -> Optional[str]:
     if not IS_CLOUD_MODE:
         return None
-    uid = (request.cookies.get(UID_COOKIE_NAME) or "").strip()
-    if uid and uid.isalnum() and 8 <= len(uid) <= 64:
-        return uid
+    for candidate in (
+        request.headers.get(UID_HEADER_NAME),
+        request.query_params.get("uid"),
+        request.cookies.get(UID_COOKIE_NAME),
+    ):
+        uid = _sanitize_uid(candidate)
+        if uid:
+            return uid
     return getattr(request.state, "omnidl_uid", None)
 
 
 @app.middleware("http")
 async def ensure_session_cookie(request: Request, call_next):
-    existing = (request.cookies.get(UID_COOKIE_NAME) or "").strip()
-    valid = existing if (existing and existing.isalnum() and 8 <= len(existing) <= 64) else None
+    valid = (
+        _sanitize_uid(request.headers.get(UID_HEADER_NAME))
+        or _sanitize_uid(request.query_params.get("uid"))
+        or _sanitize_uid(request.cookies.get(UID_COOKIE_NAME))
+    )
     new_uid = None
     if valid:
         request.state.omnidl_uid = valid
@@ -84,16 +103,28 @@ async def ensure_session_cookie(request: Request, call_next):
         new_uid = uuid.uuid4().hex
         request.state.omnidl_uid = new_uid
     response = await call_next(request)
-    if new_uid and not request.url.path.startswith("/static/"):
+    if new_uid and not request.url.path.startswith("/static/") and request.method != "OPTIONS":
         response.set_cookie(
             key=UID_COOKIE_NAME,
             value=new_uid,
             max_age=60 * 60 * 24 * 90,
             httponly=True,
-            samesite="lax",
+            samesite="none" if IS_CLOUD_MODE else "lax",
             secure=IS_CLOUD_MODE,
         )
     return response
+
+
+# Register CORS outermost so preflight OPTIONS and error responses include CORS headers
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Content-Disposition", "Content-Length", "Content-Range", "Accept-Ranges"],
+)
 
 
 class InspectRequest(BaseModel):
@@ -124,7 +155,7 @@ class BatchDownloadRequest(BaseModel):
     items: list[DownloadRequest] = Field(..., min_length=1, max_length=25)
 
 
-@app.get("/api/health")
+@app.api_route("/api/health", methods=["GET", "HEAD"])
 def health():
     disk = get_disk_status()
     return {
@@ -155,7 +186,7 @@ async def inspect_url(req: InspectRequest):
         data = await asyncio.to_thread(
             manager.inspect_url,
             clean_url_or_err,
-            req.cookies_browser,
+            None if IS_CLOUD_MODE else req.cookies_browser,
             req.cookies_file_id,
         )
         return data
@@ -331,6 +362,8 @@ def open_downloads_folder():
 @app.post("/api/cookies/upload")
 async def upload_cookies(file: UploadFile = File(...)):
     """Upload a Netscape cookies.txt file for authenticated access to supported platforms."""
+    if IS_CLOUD_MODE:
+        raise HTTPException(status_code=403, detail="Cookie uploads are disabled in web mode.")
     content = await file.read(2 * 1024 * 1024 + 1)
     if not content:
         raise HTTPException(status_code=400, detail="Cookies file is empty.")
@@ -357,6 +390,8 @@ async def upload_cookies(file: UploadFile = File(...)):
 @app.delete("/api/cookies/{cookies_file_id}")
 def delete_cookies(cookies_file_id: str):
     """Delete a previously uploaded cookies file from the server."""
+    if IS_CLOUD_MODE:
+        raise HTTPException(status_code=403, detail="Cookie management is disabled in web mode.")
     safe_name = Path(cookies_file_id).name
     if not safe_name.startswith("cookies_") or not safe_name.endswith(".txt"):
         raise HTTPException(status_code=400, detail="Invalid cookies file ID.")
@@ -444,6 +479,6 @@ async def sse_events(request: Request):
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def serve_index():
     return FileResponse(str(STATIC_DIR / "index.html"))

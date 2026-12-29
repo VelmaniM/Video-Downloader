@@ -83,6 +83,14 @@
         </div>
       </section>
 
+      <!-- Backend Wake-up / Connection Status Banner -->
+      <div class="alert alert-info hidden" id="backendStatusBox" role="status">
+        <div class="alert-body">
+          <strong id="backendStatusTitle">Connecting to server…</strong>
+          <p id="backendStatusText">Starting backend service — this can take up to 30–50 seconds on the first visit.</p>
+        </div>
+      </div>
+
       <!-- Inline Error Alert -->
       <div class="alert alert-error hidden" id="errorBox" role="alert">
         <div class="alert-body">
@@ -202,6 +210,7 @@
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
+  <script src="/static/config.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

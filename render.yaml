@@ -3,7 +3,9 @@ services:
     name: omnidl-video-downloader
     runtime: docker
     plan: free
+    region: singapore
     healthCheckPath: /api/health
+    autoDeploy: true
     envVars:
       - key: PORT
         value: "10000"
@@ -11,3 +13,5 @@ services:
         value: "true"
       - key: FILE_RETENTION_SECONDS
         value: "1800"
+      - key: ALLOWED_ORIGIN_REGEX
+        value: "^https://([a-z0-9-]+\\.)*vercel\\.app$|^https?://(localhost|127\\.0\\.0\\.1)(:\\d+)?$"

@@ -1,6 +1,57 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
+  const API_BASE = String(window.OMNIDL_API_BASE || "").trim().replace(/\/+$/, "");
+
+  function getOrCreateClientId() {
+    const key = "omnidl_uid";
+    try {
+      const existing = (localStorage.getItem(key) || "").trim();
+      if (/^[a-zA-Z0-9]{8,64}$/.test(existing)) return existing;
+    } catch {
+      // Ignore storage restrictions
+    }
+    let generated = "";
+    try {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      generated = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    } catch {
+      generated = (Date.now().toString(16) + Math.random().toString(16).slice(2) + "00000000").slice(0, 24);
+    }
+    try {
+      localStorage.setItem(key, generated);
+    } catch {
+      // Ignore storage restrictions
+    }
+    return generated;
+  }
+
+  function apiUrl(path, params) {
+    const base = `${API_BASE}${path}`;
+    if (!params) return base;
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    });
+    const str = qs.toString();
+    return str ? `${base}?${str}` : base;
+  }
+
+  function fileDownloadUrl(jobId) {
+    return apiUrl(`/api/files/${encodeURIComponent(jobId)}`, state.cloudMode || API_BASE ? { uid: state.clientId } : null);
+  }
+
+  function apiFetch(path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (state.clientId) headers.set("X-OmniDL-Client-Id", state.clientId);
+    return fetch(apiUrl(path), {
+      ...options,
+      headers,
+      credentials: API_BASE ? "omit" : "same-origin",
+    });
+  }
+
   const state = {
     inspected: null,
     activeTab: "video",
@@ -8,26 +59,86 @@
     jobs: new Map(),
     autoHandled: new Set(),
     eventSource: null,
-    cloudMode: false,
+    cloudMode: Boolean(API_BASE),
+    clientId: getOrCreateClientId(),
+    backendOnline: false,
   };
+
+  function setBackendBanner(show, title, text) {
+    const box = $("backendStatusBox");
+    if (!box) return;
+    if (!show) {
+      box.classList.add("hidden");
+      return;
+    }
+    if (title) $("backendStatusTitle").textContent = title;
+    if (text) $("backendStatusText").textContent = text;
+    box.classList.remove("hidden");
+  }
 
   function syncModeUI() {
     const openFolderBtn = $("openFolderBtn");
     if (openFolderBtn) {
-      openFolderBtn.classList.toggle("hidden", state.cloudMode);
+      openFolderBtn.classList.toggle("hidden", state.cloudMode || Boolean(API_BASE));
     }
   }
 
-  const healthReady = fetch("/api/health")
-    .then((r) => (r.ok ? r.json() : null))
-    .then((d) => {
-      if (d) {
-        state.cloudMode = Boolean(d.cloud_mode);
-        syncModeUI();
-        renderJobs();
+  async function checkBackendHealth(retries = 4) {
+    let slowTimer = null;
+    if (API_BASE) {
+      slowTimer = setTimeout(() => {
+        if (!state.backendOnline) {
+          setBackendBanner(
+            true,
+            "Waking up backend server…",
+            "The Render backend is starting from sleep (usually 20–50 seconds on the first visit). It will connect automatically."
+          );
+        }
+      }, 2800);
+    }
+
+    try {
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+          const res = await apiFetch("/api/health");
+          if (res.ok) {
+            const d = await res.json();
+            state.backendOnline = true;
+            state.cloudMode = Boolean(d.cloud_mode || API_BASE);
+            setBackendBanner(false);
+            syncModeUI();
+            renderJobs();
+            return true;
+          }
+          if (res.status < 500 && res.status !== 404) {
+            break;
+          }
+        } catch {
+          // Backend may still be waking up or offline
+        }
+        if (attempt < retries) {
+          setBackendBanner(
+            true,
+            "Connecting to backend…",
+            `Waiting for the backend service to come online (retry ${attempt + 1}/${retries})…`
+          );
+          await new Promise((r) => setTimeout(r, Math.min(2000 * (attempt + 1), 8000)));
+        }
       }
-    })
-    .catch(() => {});
+      if (API_BASE) {
+        setBackendBanner(
+          true,
+          "Backend server is currently offline",
+          "Could not reach the backend API right now. Please make sure the Render backend service is deployed and running, then refresh."
+        );
+      }
+      return false;
+    } finally {
+      if (slowTimer) clearTimeout(slowTimer);
+    }
+  }
+
+  const healthReady = checkBackendHealth();
   syncModeUI();
 
   function toast(msg, kind = "info") {
@@ -62,7 +173,7 @@
 
   function thumbProxy(url) {
     if (!url) return "";
-    return `/api/thumbnail?url=${encodeURIComponent(url)}`;
+    return apiUrl("/api/thumbnail", { url });
   }
 
   function escapeHtml(s) {
@@ -107,7 +218,7 @@
 
     if (job.file_exists) {
       const a = document.createElement("a");
-      a.href = `/api/files/${encodeURIComponent(job.id)}`;
+      a.href = fileDownloadUrl(job.id);
       a.setAttribute("download", job.filename || "");
       a.style.display = "none";
       document.body.appendChild(a);
@@ -122,7 +233,7 @@
     const removeDelay = state.cloudMode ? 30000 : 2200;
     setTimeout(async () => {
       try {
-        await fetch(`/api/jobs/${encodeURIComponent(job.id)}`, { method: "DELETE" });
+        await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}`, { method: "DELETE" });
       } catch {
         // Ignore transient network errors
       }
@@ -183,7 +294,7 @@
     $("inspectBtn").querySelector(".btn-label").textContent = "Analyzing…";
 
     try {
-      const res = await fetch("/api/inspect", {
+      const res = await apiFetch("/api/inspect", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
@@ -300,7 +411,7 @@
     const btn = $("startDownloadBtn");
     btn.disabled = true;
     try {
-      const res = await fetch("/api/download", {
+      const res = await apiFetch("/api/download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -371,7 +482,7 @@
     }
 
     try {
-      const res = await fetch("/api/download/batch", {
+      const res = await apiFetch("/api/download/batch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -474,7 +585,7 @@
               <div class="job-bottom">
                 <div class="job-metrics">${metrics.map((m) => `<span>${escapeHtml(m)}</span>`).join("")}</div>
                 <div class="job-btns">
-                  ${isDone && j.file_exists ? `<a class="secondary-btn sm success" href="/api/files/${encodeURIComponent(j.id)}" download>Save</a>` : ""}
+                  ${isDone && j.file_exists ? `<a class="secondary-btn sm success" href="${escapeHtml(fileDownloadUrl(j.id))}" download>Save</a>` : ""}
                   ${isDone && j.file_exists && !state.cloudMode ? `<button type="button" class="secondary-btn sm" data-action="reveal" data-id="${escapeHtml(j.id)}">Open</button>` : ""}
                   ${isActive ? `<button type="button" class="secondary-btn sm danger" data-action="cancel" data-id="${escapeHtml(j.id)}">Cancel</button>` : ""}
                   ${canRetry ? `<button type="button" class="secondary-btn sm" data-action="retry" data-id="${escapeHtml(j.id)}">Resume</button>` : ""}
@@ -497,20 +608,20 @@
 
     try {
       if (action === "cancel") {
-        const res = await fetch(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+        const res = await apiFetch(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" });
         const d = await readJsonSafe(res, "Could not cancel.");
         if (d.job) upsertJob(d.job);
       } else if (action === "retry") {
-        const res = await fetch(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
+        const res = await apiFetch(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
         const d = await readJsonSafe(res, "Could not resume.");
         if (!res.ok) throw new Error(d.detail || "Could not resume.");
         if (d.job) upsertJob(d.job);
         toast("Resuming…", "ok");
       } else if (action === "reveal") {
-        const res = await fetch(`/api/files/${encodeURIComponent(id)}/reveal`, { method: "POST" });
+        const res = await apiFetch(`/api/files/${encodeURIComponent(id)}/reveal`, { method: "POST" });
         if (!res.ok) throw new Error("File not found.");
       } else if (action === "delete") {
-        await fetch(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
+        await apiFetch(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
         state.jobs.delete(id);
         renderJobs();
       }
@@ -521,7 +632,7 @@
 
   $("openFolderBtn").addEventListener("click", async () => {
     try {
-      await fetch("/api/open-downloads", { method: "POST" });
+      await apiFetch("/api/open-downloads", { method: "POST" });
     } catch {
       toast("Could not open folder", "err");
     }
@@ -532,8 +643,15 @@
     if (state.eventSource) {
       state.eventSource.close();
     }
-    const es = new EventSource("/api/events");
+    const es = new EventSource(apiUrl("/api/events", { uid: state.clientId }));
     state.eventSource = es;
+
+    es.onopen = () => {
+      if (!state.backendOnline) {
+        state.backendOnline = true;
+        setBackendBanner(false);
+      }
+    };
 
     es.onmessage = (ev) => {
       try {
@@ -543,7 +661,7 @@
           // Keep active/interrupted/failed jobs visible; auto-clear already-completed items from list
           (msg.jobs || []).forEach((j) => {
             if (j.status === "completed") {
-              fetch(`/api/jobs/${encodeURIComponent(j.id)}`, { method: "DELETE" }).catch(() => {});
+              apiFetch(`/api/jobs/${encodeURIComponent(j.id)}`, { method: "DELETE" }).catch(() => {});
             } else {
               state.jobs.set(j.id, j);
             }
@@ -564,6 +682,8 @@
     };
   }
 
-  // Wait for /api/health first so session cookie is guaranteed before opening EventSource
-  healthReady.finally(() => connectSSE());
+  // Wait for /api/health first so backend readiness & cloud mode are confirmed before opening EventSource
+  healthReady.then((ok) => {
+    if (ok || !API_BASE) connectSSE();
+  });
 })();

@@ -1606,8 +1606,13 @@ class DownloadManager:
                 is_trimmed=is_trimmed,
             )
 
-            # Automatic 4K 60fps clarity enhancement when best_4k60 mode is selected
-            want_enhance = (not is_audio) and (job.get("quality_id") in ("best_4k60", "enhance_4k60"))
+            # Automatic 4K 60fps clarity enhancement when best_4k60 mode is selected.
+            # Skip software re-encoding in cloud mode (512MB RAM containers) to avoid OOM restarts.
+            want_enhance = (
+                (not IS_CLOUD_MODE)
+                and (not is_audio)
+                and (job.get("quality_id") in ("best_4k60", "enhance_4k60"))
+            )
             if want_enhance:
                 w = check.get("width") or 0
                 h = check.get("height") or 0

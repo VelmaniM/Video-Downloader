@@ -116,6 +116,14 @@ IS_CLOUD_MODE = (
 FILE_RETENTION_SECONDS = max(300, int(os.environ.get("FILE_RETENTION_SECONDS", "1800")))
 ENV_COOKIE_FILE = COOKIES_DIR / ".env_cookies.txt"
 
+# Cross-origin allowlist for split frontend (Vercel) -> backend (Render) hosting
+_raw_origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
+ALLOWED_ORIGINS: list[str] = [o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip()]
+ALLOWED_ORIGIN_REGEX: str = os.environ.get(
+    "ALLOWED_ORIGIN_REGEX",
+    r"^https://([a-z0-9-]+\.)*vercel\.app$|^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+).strip()
+
 # Concurrency & resilience defaults (tuned down on cloud free tiers to prevent OOM restarts)
 MAX_CONCURRENT_DOWNLOADS = 1 if IS_CLOUD_MODE else 2
 # Note: Do NOT set http_chunk_size globally — YouTube's DASH/post-live segment CDN
