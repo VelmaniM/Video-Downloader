@@ -13,5 +13,7 @@ services:
         value: "true"
       - key: FILE_RETENTION_SECONDS
         value: "1800"
+      - key: ALLOWED_ORIGINS
+        value: "https://omnidl-video-downloader.vercel.app"
       - key: ALLOWED_ORIGIN_REGEX
         value: "^https://([a-z0-9-]+\\.)*vercel\\.app$|^https?://(localhost|127\\.0\\.0\\.1)(:\\d+)?$"

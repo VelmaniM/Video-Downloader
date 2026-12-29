@@ -22,14 +22,16 @@ pip install -r requirements.txt
 
 Then open `http://127.0.0.1:8765`.
 
-## Deploy Live (Docker / Render / Railway)
+## Live Deployment (Vercel Frontend + Render Backend)
 
-Because this app requires a Python backend with `yt-dlp` and `ffmpeg`, GitHub Pages (static-only) cannot run it. Use a container host such as **Render**, **Railway**, or **Fly.io** with the included `Dockerfile` and `render.yaml`:
+- **Frontend (Vercel):** https://omnidl-video-downloader.vercel.app
+- **Backend (Render Docker API):** `https://omnidl-video-downloader.onrender.com` (health check: `/api/health`)
 
-### Render (Blueprint)
-1. Sign in at [render.com](https://render.com) with GitHub.
-2. Click **New + → Blueprint** and select `VelmaniM/Video-Downloader`.
-3. Click **Apply** — Render builds the included `Dockerfile` and gives you a live HTTPS URL.
+### Deploy Backend on Render (One-Click Blueprint)
+1. Open: https://render.com/deploy?repo=https://github.com/VelmaniM/Video-Downloader
+2. Click **Apply** — Render builds the included `Dockerfile` (`python:3.12-slim-trixie` + `ffmpeg` + `quickjs`) using `render.yaml`.
+3. Once live, verify `https://omnidl-video-downloader.onrender.com/api/health` returns `{"ok": true, ...}`.
+   - If Render assigns a different URL, update `static/config.js` with that URL and push to `main` (Vercel auto-redeploys).
 
 ### Docker
 ```bash
