@@ -115,6 +115,8 @@ IS_CLOUD_MODE = (
 )
 FILE_RETENTION_SECONDS = max(300, int(os.environ.get("FILE_RETENTION_SECONDS", "1800")))
 ENV_COOKIE_FILE = COOKIES_DIR / ".env_cookies.txt"
+PROXY_URL: Optional[str] = os.environ.get("YTDLP_PROXY", "").strip() or None
+FORCE_IPV4: bool = os.environ.get("YTDLP_FORCE_IPV4", "1").strip().lower() in ("1", "true", "yes")
 
 # Cross-origin allowlist for split frontend (Vercel) -> backend (Render) hosting
 _raw_origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
@@ -143,23 +145,54 @@ MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # Require at least 512 MB free before s
 SUPPORTED_BROWSERS = {"chrome", "safari", "firefox", "brave", "edge", "chromium", "opera"}
 
 
-def get_default_cookiefile() -> Optional[Path]:
-    """Return a configured default Netscape cookies.txt path from env vars, if present."""
+def _normalize_cookie_bytes(raw: bytes) -> bytes:
+    """Normalize line endings, escaped newlines, and ensure Netscape header."""
+    text = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
+    # Handle env vars pasted with literal \n or \t escapes
+    if "\n" not in text and "\\n" in text:
+        text = text.replace("\\n", "\n").replace("\\t", "\t")
+    lines = text.splitlines()
+    # Drop wrapping quotes if user pasted quotes around the value
+    if len(lines) == 1 and lines[0].startswith(("'", '"')) and lines[0].endswith(("'", '"')):
+        lines = [lines[0][1:-1]]
+    cleaned = "\n".join(lines).strip()
+    if cleaned and not cleaned.lower().startswith("# netscape http cookie file"):
+        cleaned = "# Netscape HTTP Cookie File\n" + cleaned
+    return (cleaned + "\n").encode("utf-8") if cleaned else b""
+
+
+def _decode_b64_cookies(b64_val: str) -> Optional[bytes]:
+    compact = "".join(b64_val.split())
+    if not compact:
+        return None
+    pad = (-len(compact)) % 4
+    if pad:
+        compact += "=" * pad
+    try:
+        return base64.b64decode(compact, validate=False)
+    except Exception:
+        return None
+
+
+def _get_default_cookie_source() -> tuple[Optional[Path], Optional[str]]:
+    """Return (cookiefile_path, source_name) where source_name is 'path' | 'b64' | 'content'."""
     env_path = os.environ.get("YTDLP_COOKIES_PATH", "").strip()
     if env_path:
         p = Path(env_path).expanduser()
         if p.is_file():
-            return p
+            return p, "path"
 
     raw_bytes: Optional[bytes] = None
+    source: Optional[str] = None
     b64_val = os.environ.get("YTDLP_COOKIES_B64", "").strip()
     if b64_val:
-        try:
-            raw_bytes = base64.b64decode(b64_val, validate=False)
-        except Exception:
-            raw_bytes = None
+        decoded = _decode_b64_cookies(b64_val)
+        if decoded:
+            raw_bytes = _normalize_cookie_bytes(decoded)
+            source = "b64"
     elif os.environ.get("YTDLP_COOKIES_CONTENT", "").strip():
-        raw_bytes = os.environ["YTDLP_COOKIES_CONTENT"].encode("utf-8")
+        raw_bytes = _normalize_cookie_bytes(os.environ["YTDLP_COOKIES_CONTENT"].encode("utf-8"))
+        source = "content"
 
     if raw_bytes:
         try:
@@ -169,11 +202,72 @@ def get_default_cookiefile() -> Optional[Path]:
                     os.chmod(ENV_COOKIE_FILE, 0o600)
                 except OSError:
                     pass
-            return ENV_COOKIE_FILE
+            return ENV_COOKIE_FILE, source
         except OSError:
-            return None
+            return None, None
 
-    return None
+    return None, None
+
+
+def get_default_cookiefile() -> Optional[Path]:
+    """Return a configured default Netscape cookies.txt path from env vars, if present."""
+    path, _ = _get_default_cookie_source()
+    return path
+
+
+def get_cookie_diagnostics() -> dict[str, Any]:
+    """Return non-sensitive metadata about server-configured cookies (never reveals values)."""
+    import time
+
+    path, source = _get_default_cookie_source()
+    diag: dict[str, Any] = {
+        "configured": path is not None,
+        "source": source,
+        "valid_netscape": False,
+        "youtube_cookies": 0,
+        "has_auth_cookie": False,
+        "expired_auth": False,
+    }
+    if path is None:
+        return diag
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return diag
+
+    now = time.time()
+    tab_lines = 0
+    auth_names = {"SID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO"}
+    auth_found = 0
+    auth_expired = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or (s.startswith("#") and not s.startswith("#HttpOnly_")):
+            continue
+        if s.startswith("#HttpOnly_"):
+            s = s[len("#HttpOnly_"):]
+        parts = s.split("\t")
+        if len(parts) < 7:
+            continue
+        tab_lines += 1
+        domain = parts[0].lower()
+        try:
+            exp = float(parts[4])
+        except ValueError:
+            exp = 0.0
+        name = parts[5]
+        if "youtube.com" in domain or "youtu.be" in domain or "google.com" in domain:
+            if "youtube.com" in domain:
+                diag["youtube_cookies"] += 1
+            if name in auth_names:
+                auth_found += 1
+                if exp > 0 and exp < now:
+                    auth_expired += 1
+
+    diag["valid_netscape"] = tab_lines > 0
+    diag["has_auth_cookie"] = auth_found > 0
+    diag["expired_auth"] = auth_found > 0 and auth_expired == auth_found
+    return diag
 
 
 def get_disk_status() -> dict[str, int | float]:

@@ -28,10 +28,12 @@ from .config import (
     FILE_RETENTION_SECONDS,
     IS_CLOUD_MODE,
     JS_RUNTIMES,
+    PROXY_URL,
     SPEED_PROFILES,
     STATIC_DIR,
     SUPPORTED_BROWSERS,
     format_bytes,
+    get_cookie_diagnostics,
     get_default_cookiefile,
     get_disk_status,
     get_js_runtime_status,
@@ -132,6 +134,7 @@ class InspectRequest(BaseModel):
     cookies_browser: Optional[str] = None
     cookies_file_id: Optional[str] = None
     speed_profile: str = DEFAULT_SPEED_PROFILE
+    client_strategy: Optional[str] = None
 
 
 class DownloadRequest(BaseModel):
@@ -149,6 +152,7 @@ class DownloadRequest(BaseModel):
     cookies_browser: Optional[str] = None
     cookies_file_id: Optional[str] = None
     speed_profile: str = DEFAULT_SPEED_PROFILE
+    client_strategy: Optional[str] = None
 
 
 class BatchDownloadRequest(BaseModel):
@@ -172,6 +176,8 @@ def health():
         "speed_profiles": SPEED_PROFILES,
         "default_speed_profile": DEFAULT_SPEED_PROFILE,
         "cookies_configured": get_default_cookiefile() is not None,
+        "cookie_diagnostics": get_cookie_diagnostics(),
+        "proxy_configured": bool(PROXY_URL),
         "cloud_mode": IS_CLOUD_MODE,
     }
 
@@ -218,6 +224,7 @@ def start_download(req: DownloadRequest, request: Request):
             cookies_browser=None if IS_CLOUD_MODE else req.cookies_browser,
             cookies_file_id=req.cookies_file_id,
             speed_profile=req.speed_profile,
+            client_strategy=req.client_strategy,
             owner_id=_get_owner_id(request),
         )
         return {"job": job}

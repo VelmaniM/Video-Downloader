@@ -26,12 +26,14 @@ from .config import (
     DOWNLOADS_DIR,
     FFMPEG_PATH,
     FFPROBE_PATH,
+    FORCE_IPV4,
     IS_CLOUD_MODE,
     JOBS_FILE,
     JS_RUNTIMES,
     MAX_AUTO_RESUMES,
     MAX_CONCURRENT_DOWNLOADS,
     MIN_FREE_DISK_BYTES,
+    PROXY_URL,
     SPEED_PROFILES,
     STALL_TIMEOUT_SECONDS,
     SUPPORTED_BROWSERS,
@@ -436,14 +438,114 @@ def translate_error(raw: str) -> str:
 
 
 def _candidate_urls(url: str) -> list[str]:
-    """Return normalized fallback URLs (e.g. YouTube /live/<id> -> /watch?v=<id>)."""
+    """Return normalized fallback URLs (e.g. YouTube /live/<id>, /shorts/<id>, youtu.be/<id> -> /watch?v=<id>)."""
     urls = [url]
-    m = re.match(r"^https?://(?:www\.|m\.)?youtube\.com/live/([A-Za-z0-9_-]{6,})", url)
-    if m:
-        watch_url = f"https://www.youtube.com/watch?v={m.group(1)}"
-        if watch_url not in urls:
-            urls.append(watch_url)
+    patterns = (
+        r"^https?://(?:www\.|m\.)?youtube\.com/live/([A-Za-z0-9_-]{6,})",
+        r"^https?://(?:www\.|m\.)?youtube\.com/shorts/([A-Za-z0-9_-]{6,})",
+        r"^https?://youtu\.be/([A-Za-z0-9_-]{6,})",
+    )
+    for pat in patterns:
+        m = re.match(pat, url)
+        if m:
+            watch_url = f"https://www.youtube.com/watch?v={m.group(1)}"
+            if watch_url not in urls:
+                urls.append(watch_url)
     return urls
+
+
+def _is_youtube_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(h in low for h in ("youtube.com/", "youtu.be/", "music.youtube.com/"))
+
+
+def _should_try_fallback(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    triggers = (
+        "not a bot",
+        "sign in",
+        "login required",
+        "log in",
+        "no video formats found",
+        "requested format is not available",
+        "live event has ended",
+        "http error 403",
+        "forbidden",
+        "cookies",
+        "video unavailable",
+        "not available",
+        "player response",
+        "extraction failed",
+    )
+    return any(t in low for t in triggers)
+
+
+def _youtube_strategies(
+    url: str,
+    *,
+    has_cookies: bool,
+    preferred: Optional[str] = None,
+) -> list[tuple[str, str, bool, dict[str, Any]]]:
+    """Return ordered (label, target_url, use_cookies, extra_ydl_opts) strategies for YouTube."""
+    candidates = _candidate_urls(url)
+    primary_url = candidates[0]
+    watch_url = candidates[1] if len(candidates) > 1 else primary_url
+
+    strategies: list[tuple[str, str, bool, dict[str, Any]]] = [
+        ("default", primary_url, has_cookies, {}),
+    ]
+    if watch_url != primary_url:
+        strategies.append(("watch_default", watch_url, has_cookies, {}))
+
+    if has_cookies:
+        strategies.append(
+            (
+                "tv_mweb_cookies",
+                watch_url,
+                True,
+                {"extractor_args": {"youtube": {"player_client": ["tv", "mweb", "web_safari"]}}},
+            )
+        )
+
+    strategies.append(
+        (
+            "web_embedded_nocookies",
+            watch_url,
+            False,
+            {"extractor_args": {"youtube": {"player_client": ["web_embedded", "tv_simply"]}}},
+        )
+    )
+    strategies.append(
+        (
+            "android_vr_nocookies",
+            watch_url,
+            False,
+            {"extractor_args": {"youtube": {"player_client": ["android_vr", "ios", "android"]}}},
+        )
+    )
+    if has_cookies:
+        strategies.append(("default_nocookies", watch_url, False, {}))
+
+    if preferred:
+        matched = [s for s in strategies if s[0] == preferred]
+        rest = [s for s in strategies if s[0] != preferred]
+        if matched:
+            return matched + rest
+    return strategies
+
+
+def _make_temp_cookie_copy(src: Path) -> Optional[Path]:
+    """Copy cookies file to an isolated temp file so yt-dlp never corrupts the shared env file."""
+    try:
+        tmp = COOKIES_DIR / f".tmp_{uuid.uuid4().hex[:10]}.txt"
+        shutil.copyfile(src, tmp)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        return tmp
+    except OSError:
+        return None
 
 
 def _base_ydl_opts(
@@ -451,6 +553,8 @@ def _base_ydl_opts(
     cookies_file_id: Optional[str] = None,
     logger: Optional[Any] = None,
     concurrent_fragments: Optional[int] = None,
+    use_cookies: bool = True,
+    cookiefile_override: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Build hardened yt-dlp base options optimized for max internet speed & 5hr+ videos."""
     frags = int(concurrent_fragments) if concurrent_fragments else CONCURRENT_FRAGMENTS
@@ -478,6 +582,12 @@ def _base_ydl_opts(
         "concurrent_fragment_downloads": frags,
     }
 
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
+
+    if FORCE_IPV4 and IS_CLOUD_MODE:
+        opts["source_address"] = "0.0.0.0"
+
     if JS_RUNTIMES:
         opts["js_runtimes"] = JS_RUNTIMES
 
@@ -488,19 +598,22 @@ def _base_ydl_opts(
         opts["logger"] = logger
 
     # Optional cookies handling (explicit upload > browser > env default)
-    if cookies_file_id:
-        safe_name = Path(cookies_file_id).name
-        cookie_path = (COOKIES_DIR / safe_name).resolve()
-        if cookie_path.parent == COOKIES_DIR.resolve() and cookie_path.is_file():
-            opts["cookiefile"] = str(cookie_path)
-    elif cookies_browser:
-        b = cookies_browser.strip().lower()
-        if b in SUPPORTED_BROWSERS:
-            opts["cookiesfrombrowser"] = (b,)
-    else:
-        default_cookie = get_default_cookiefile()
-        if default_cookie is not None:
-            opts["cookiefile"] = str(default_cookie)
+    if use_cookies:
+        if cookiefile_override is not None and cookiefile_override.is_file():
+            opts["cookiefile"] = str(cookiefile_override)
+        elif cookies_file_id:
+            safe_name = Path(cookies_file_id).name
+            cookie_path = (COOKIES_DIR / safe_name).resolve()
+            if cookie_path.parent == COOKIES_DIR.resolve() and cookie_path.is_file():
+                opts["cookiefile"] = str(cookie_path)
+        elif cookies_browser:
+            b = cookies_browser.strip().lower()
+            if b in SUPPORTED_BROWSERS:
+                opts["cookiesfrombrowser"] = (b,)
+        else:
+            default_cookie = get_default_cookiefile()
+            if default_cookie is not None:
+                opts["cookiefile"] = str(default_cookie)
 
     return opts
 
@@ -786,50 +899,83 @@ class DownloadManager:
         cookies_browser: Optional[str] = None,
         cookies_file_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Inspect any social media URL without downloading media."""
-        warnings: list[str] = []
-        opts = _base_ydl_opts(
-            cookies_browser=cookies_browser,
-            cookies_file_id=cookies_file_id,
-            logger=_SilentLogger(warnings),
-        )
-        opts.update(
-            {
-                "skip_download": True,
-                "noplaylist": True,
-                "extract_flat": "in_playlist",
-                "extractor_retries": 1,
-                "retries": 2,
-                "socket_timeout": 15,
-            }
-        )
+        """Inspect any social media URL without downloading media, with smart YouTube client fallbacks."""
+        default_cookie = get_default_cookiefile()
+        has_cookies = bool(cookies_file_id or cookies_browser or default_cookie is not None)
+
+        if _is_youtube_url(url):
+            strategies = _youtube_strategies(url, has_cookies=has_cookies)
+        else:
+            strategies = [("default", url, has_cookies, {})]
+            if has_cookies:
+                strategies.append(("default_nocookies", url, False, {}))
 
         info = None
+        winning_strategy = "default"
         last_exc: Optional[Exception] = None
-        candidates = _candidate_urls(url)
         with self._inspect_sem:
             try:
-                for idx, target_url in enumerate(candidates):
+                for idx, (label, target_url, use_cookies, extra_opts) in enumerate(strategies):
+                    warnings: list[str] = []
+                    tmp_cookie: Optional[Path] = None
                     try:
+                        if use_cookies and not cookies_file_id and not cookies_browser and default_cookie is not None:
+                            tmp_cookie = _make_temp_cookie_copy(default_cookie)
+                        opts = _base_ydl_opts(
+                            cookies_browser=cookies_browser,
+                            cookies_file_id=cookies_file_id,
+                            logger=_SilentLogger(warnings),
+                            use_cookies=use_cookies,
+                            cookiefile_override=tmp_cookie,
+                        )
+                        opts.update(
+                            {
+                                "skip_download": True,
+                                "noplaylist": True,
+                                "extract_flat": "in_playlist",
+                                "extractor_retries": 0 if IS_CLOUD_MODE else 1,
+                                "retries": 1 if IS_CLOUD_MODE else 2,
+                                "socket_timeout": 12 if IS_CLOUD_MODE else 15,
+                            }
+                        )
+                        opts.update(extra_opts)
                         with yt_dlp.YoutubeDL(opts) as ydl:
                             info = ydl.extract_info(target_url, download=False)
                         if info:
+                            winning_strategy = label
+                            print(f"[inspect ok] strategy={label} url={target_url}", file=sys.stderr, flush=True)
                             break
                     except DownloadError as exc:
                         last_exc = exc
-                        low = str(exc).lower()
-                        if idx + 1 < len(candidates) and (
-                            "live event has ended" in low or "no video formats found" in low
-                        ):
-                            continue
+                        print(
+                            f"[inspect fail] strategy={label} url={target_url}: {str(exc)[:180]}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                         if warnings:
-                            print(f"[inspect warn] {target_url}: {' | '.join(warnings[-5:])}", file=sys.stderr, flush=True)
+                            print(
+                                f"[inspect warn] strategy={label}: {' | '.join(warnings[-3:])}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        if idx + 1 < len(strategies) and _should_try_fallback(str(exc)):
+                            continue
                         raise ValueError(translate_error(str(exc))) from exc
                     except Exception as exc:
                         last_exc = exc
-                        if warnings:
-                            print(f"[inspect err] {target_url}: {' | '.join(warnings[-5:])}", file=sys.stderr, flush=True)
+                        print(
+                            f"[inspect err] strategy={label} url={target_url}: {str(exc)[:180]}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        if idx + 1 < len(strategies) and _should_try_fallback(str(exc)):
+                            continue
                         raise ValueError(translate_error(str(exc))) from exc
+                    finally:
+                        if tmp_cookie is not None:
+                            tmp_cookie.unlink(missing_ok=True)
+                        if IS_CLOUD_MODE and info is None:
+                            gc.collect()
             finally:
                 if IS_CLOUD_MODE:
                     gc.collect()
@@ -911,6 +1057,7 @@ class DownloadManager:
             "subtitle_langs": subtitle_langs[:20],
             "disk": get_disk_status(),
             "js_runtime": next(iter(JS_RUNTIMES.keys()), None),
+            "client_strategy": winning_strategy,
         }
 
     def enqueue(
@@ -930,6 +1077,7 @@ class DownloadManager:
         cookies_browser: Optional[str] = None,
         cookies_file_id: Optional[str] = None,
         speed_profile: str = DEFAULT_SPEED_PROFILE,
+        client_strategy: Optional[str] = None,
         owner_id: Optional[str] = None,
         existing_job_id: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -966,6 +1114,7 @@ class DownloadManager:
             "end_sec": end_sec,
             "cookies_browser": cookies_browser,
             "cookies_file_id": cookies_file_id,
+            "client_strategy": client_strategy,
             "owner_id": owner_id,
             "status": "queued",
             "phase": "Queued — waiting for slot…",
@@ -1020,6 +1169,7 @@ class DownloadManager:
             cookies_browser=old.get("cookies_browser"),
             cookies_file_id=old.get("cookies_file_id"),
             speed_profile=old.get("speed_profile", DEFAULT_SPEED_PROFILE),
+            client_strategy=old.get("client_strategy"),
             owner_id=old.get("owner_id"),
             existing_job_id=job_id,
         )
@@ -1422,12 +1572,21 @@ class DownloadManager:
         is_trimmed = job.get("start_sec") is not None or job.get("end_sec") is not None
         merge_fmt = "mp4"
 
-        def build_opts(frags: int, container: str) -> dict[str, Any]:
+        def build_opts(
+            frags: int,
+            container: str,
+            *,
+            use_cookies: bool = True,
+            cookiefile_override: Optional[Path] = None,
+            extra_opts: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
             opts = _base_ydl_opts(
                 cookies_browser=job.get("cookies_browser"),
                 cookies_file_id=job.get("cookies_file_id"),
                 logger=_SilentLogger(warnings, on_retry=notify_retry),
                 concurrent_fragments=frags,
+                use_cookies=use_cookies,
+                cookiefile_override=cookiefile_override,
             )
             opts.update(
                 {
@@ -1443,6 +1602,8 @@ class DownloadManager:
                     "postprocessors": list(postprocessors or []),
                 }
             )
+            if extra_opts:
+                opts.update(extra_opts)
             if not is_audio:
                 opts["merge_output_format"] = container
             if job.get("embed_subtitles") and not is_audio:
@@ -1463,10 +1624,22 @@ class DownloadManager:
         try:
             info = None
             cur_frags = initial_frags
-            target_urls = _candidate_urls(job["url"])
-            url_idx = 0
+            default_cookie = get_default_cookiefile()
+            has_cookies = bool(job.get("cookies_file_id") or job.get("cookies_browser") or default_cookie is not None)
+            if _is_youtube_url(job["url"]):
+                dl_strategies = _youtube_strategies(
+                    job["url"],
+                    has_cookies=has_cookies,
+                    preferred=job.get("client_strategy"),
+                )
+            else:
+                dl_strategies = [("default", job["url"], has_cookies, {})]
+                if has_cookies:
+                    dl_strategies.append(("default_nocookies", job["url"], False, {}))
+            strat_idx = 0
             force_fallback_fmt = False
-            for attempt in range(MAX_AUTO_RESUMES + 1):
+            max_iters = MAX_AUTO_RESUMES + len(dl_strategies)
+            for attempt in range(max_iters):
                 if cancel_event.is_set():
                     raise DownloadCancelled("Cancelled by user")
 
@@ -1475,12 +1648,22 @@ class DownloadManager:
                     stream_state["last_activity"] = time.monotonic()
                     stream_state["in_postprocess"] = False
 
+                strat_label, target_url, use_cookies, extra_opts = dl_strategies[strat_idx]
+                tmp_cookie: Optional[Path] = None
                 try:
-                    run_opts = build_opts(cur_frags, merge_fmt)
+                    if use_cookies and not job.get("cookies_file_id") and not job.get("cookies_browser") and default_cookie is not None:
+                        tmp_cookie = _make_temp_cookie_copy(default_cookie)
+                    run_opts = build_opts(
+                        cur_frags,
+                        merge_fmt,
+                        use_cookies=use_cookies,
+                        cookiefile_override=tmp_cookie,
+                        extra_opts=extra_opts,
+                    )
                     if force_fallback_fmt:
                         run_opts["format"] = "bestvideo+bestaudio/best"
                     with yt_dlp.YoutubeDL(run_opts) as ydl:
-                        info = ydl.extract_info(target_urls[url_idx], download=True)
+                        info = ydl.extract_info(target_url, download=True)
                     break
                 except DownloadCancelled:
                     raise
@@ -1489,11 +1672,19 @@ class DownloadManager:
                         raise DownloadCancelled("Cancelled by user") from exc
 
                     msg_low = str(exc).lower()
-                    if (
-                        url_idx + 1 < len(target_urls)
-                        and ("live event has ended" in msg_low or "no video formats found" in msg_low)
-                    ):
-                        url_idx += 1
+                    if strat_idx + 1 < len(dl_strategies) and _should_try_fallback(str(exc)):
+                        strat_idx += 1
+                        print(
+                            f"[dl fallback] {job_id}: {strat_label} failed ({str(exc)[:140]}), trying {dl_strategies[strat_idx][0]}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        self._update(
+                            job_id,
+                            status="starting",
+                            phase="Trying alternate stream method…",
+                            force_persist=True,
+                        )
                         continue
                     if (
                         not is_audio
@@ -1566,6 +1757,9 @@ class DownloadManager:
                         time.sleep(wait_s)
                         continue
                     raise
+                finally:
+                    if tmp_cookie is not None:
+                        tmp_cookie.unlink(missing_ok=True)
 
             if cancel_event.is_set():
                 raise DownloadCancelled("Cancelled by user")

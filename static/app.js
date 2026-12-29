@@ -423,6 +423,7 @@
           extractor: data.extractor,
           duration: data.duration,
           speed_profile: $("speedProfile")?.value || "turbo",
+          client_strategy: data.client_strategy || null,
         }),
       });
       const payload = await readJsonSafe(res, "Could not start download.");
