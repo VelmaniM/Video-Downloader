@@ -579,6 +579,14 @@ html, body {
   gap: 10px;
   margin-top: 14px;
 }
+.format-skeleton {
+  height: 68px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: linear-gradient(90deg, rgba(255,255,255,0.03) 25%, rgba(139,92,246,0.12) 50%, rgba(255,255,255,0.03) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.2s linear infinite;
+}
 .format-option {
   display: flex;
   flex-direction: column;

@@ -14,10 +14,11 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DOWNLOADS_DIR = BASE_DIR / "downloads"
 TEMP_DIR = DOWNLOADS_DIR / ".tmp"
 COOKIES_DIR = DOWNLOADS_DIR / ".cookies"
+YTDLP_CACHE_DIR = Path(os.environ.get("YTDLP_CACHE_DIR", str(DOWNLOADS_DIR / ".cache")))
 JOBS_FILE = DOWNLOADS_DIR / ".jobs.json"
 STATIC_DIR = BASE_DIR / "static"
 
-for _d in (DOWNLOADS_DIR, TEMP_DIR, COOKIES_DIR):
+for _d in (DOWNLOADS_DIR, TEMP_DIR, COOKIES_DIR, YTDLP_CACHE_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 

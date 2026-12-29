@@ -39,6 +39,7 @@ from .config import (
     STALL_TIMEOUT_SECONDS,
     SUPPORTED_BROWSERS,
     TEMP_DIR,
+    YTDLP_CACHE_DIR,
     format_bytes,
     format_duration,
     get_default_cookiefile,
@@ -438,21 +439,25 @@ def translate_error(raw: str) -> str:
     return cleaned or "Download failed. Please verify the URL and try again."
 
 
-def _candidate_urls(url: str) -> list[str]:
-    """Return normalized fallback URLs (e.g. YouTube /live/<id>, /shorts/<id>, youtu.be/<id> -> /watch?v=<id>)."""
-    urls = [url]
-    patterns = (
-        r"^https?://(?:www\.|m\.)?youtube\.com/live/([A-Za-z0-9_-]{6,})",
-        r"^https?://(?:www\.|m\.)?youtube\.com/shorts/([A-Za-z0-9_-]{6,})",
-        r"^https?://youtu\.be/([A-Za-z0-9_-]{6,})",
-    )
-    for pat in patterns:
-        m = re.match(pat, url)
+def _extract_youtube_id(url: str) -> Optional[str]:
+    for pat in (
+        r"(?:youtube\.com/(?:watch\?.*?v=|live/|shorts/|embed/|v/)|youtu\.be/)([A-Za-z0-9_-]{11})",
+    ):
+        m = re.search(pat, url or "")
         if m:
-            watch_url = f"https://www.youtube.com/watch?v={m.group(1)}"
-            if watch_url not in urls:
-                urls.append(watch_url)
-    return urls
+            return m.group(1)
+    return None
+
+
+def _candidate_urls(url: str) -> list[str]:
+    """Return normalized YouTube URLs prioritizing canonical /watch?v=<id> for fastest extraction."""
+    vid = _extract_youtube_id(url)
+    if vid and _is_youtube_url(url):
+        watch_url = f"https://www.youtube.com/watch?v={vid}"
+        if watch_url != url:
+            return [watch_url, url]
+        return [watch_url]
+    return [url]
 
 
 def _is_youtube_url(url: str) -> bool:
@@ -487,61 +492,67 @@ def _youtube_strategies(
     has_cookies: bool,
     preferred: Optional[str] = None,
 ) -> list[tuple[str, str, bool, dict[str, Any]]]:
-    """Return ordered (label, target_url, use_cookies, extra_ydl_opts) strategies for YouTube."""
+    """Return ordered (label, target_url, use_cookies, extra_ydl_opts) strategies optimized for speed."""
     candidates = _candidate_urls(url)
-    primary_url = candidates[0]
-    watch_url = candidates[1] if len(candidates) > 1 else primary_url
+    watch_url = candidates[0]
 
-    strategies: list[tuple[str, str, bool, dict[str, Any]]] = [
-        ("default", primary_url, has_cookies, {}),
-    ]
-    if watch_url != primary_url:
-        strategies.append(("watch_default", watch_url, has_cookies, {}))
-
+    strategies: list[tuple[str, str, bool, dict[str, Any]]] = []
     if has_cookies:
+        # Try fast mobile/TV clients first (minimal JS challenge overhead on low-CPU containers)
         strategies.append(
             (
-                "tv_mweb_cookies",
+                "tv_cookies_fast",
                 watch_url,
                 True,
-                {"extractor_args": {"youtube": {"player_client": ["tv", "mweb", "web_safari"]}}},
+                {"extractor_args": {"youtube": {"player_client": ["tv"]}}, "_use_pot": False},
             )
         )
         strategies.append(
             (
-                "tv_downgraded_cookies",
+                "default_cookies",
                 watch_url,
                 True,
-                {"extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web_embedded"]}}},
+                {"_use_pot": False},
             )
         )
+        strategies.append(
+            (
+                "mweb_safari_cookies",
+                watch_url,
+                True,
+                {"extractor_args": {"youtube": {"player_client": ["mweb", "web_safari"]}}, "_use_pot": False},
+            )
+        )
+        strategies.append(
+            (
+                "default_pot_cookies",
+                watch_url,
+                True,
+                {"_use_pot": True},
+            )
+        )
+    else:
+        strategies.append(("default", watch_url, False, {"_use_pot": False}))
+        strategies.append(("default_pot", watch_url, False, {"_use_pot": True}))
 
-    strategies.append(
-        (
-            "visionos_nocookies",
-            watch_url,
-            False,
-            {"extractor_args": {"youtube": {"player_client": ["visionos", "web_embedded"]}}},
-        )
-    )
-    strategies.append(
-        (
-            "tv_simply_nocookies",
-            watch_url,
-            False,
-            {"extractor_args": {"youtube": {"player_client": ["tv_simply", "mweb"]}}},
-        )
-    )
     strategies.append(
         (
             "android_vr_nocookies",
             watch_url,
             False,
-            {"extractor_args": {"youtube": {"player_client": ["android_vr", "ios", "android"]}}},
+            {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}, "_use_pot": False},
+        )
+    )
+    strategies.append(
+        (
+            "visionos_nocookies",
+            watch_url,
+            False,
+            {"extractor_args": {"youtube": {"player_client": ["visionos"]}}, "_use_pot": False},
         )
     )
     if has_cookies:
-        strategies.append(("default_nocookies", watch_url, False, {}))
+        strategies.append(("default_nocookies", watch_url, False, {"_use_pot": True}))
 
     if preferred:
         matched = [s for s in strategies if s[0] == preferred]
@@ -572,8 +583,9 @@ def _base_ydl_opts(
     concurrent_fragments: Optional[int] = None,
     use_cookies: bool = True,
     cookiefile_override: Optional[Path] = None,
+    use_pot: bool = False,
 ) -> dict[str, Any]:
-    """Build hardened yt-dlp base options optimized for max internet speed & 5hr+ videos."""
+    """Build hardened yt-dlp base options optimized for speed, caching & 5hr+ videos."""
     frags = int(concurrent_fragments) if concurrent_fragments else CONCURRENT_FRAGMENTS
     frags = max(1, min(32, frags))
     opts: dict[str, Any] = {
@@ -586,12 +598,12 @@ def _base_ydl_opts(
         "file_access_retries": 5,
         "extractor_retries": 5,
         "buffersize": DOWNLOAD_BUFFER_SIZE,
+        "cachedir": str(YTDLP_CACHE_DIR),
         "retry_sleep_functions": {
             "http": lambda n: min(2 ** n, 15),
             "fragment": lambda n: min(1.5 ** n, 10),
             "extractor": lambda n: min(2 ** n, 15),
         },
-        "remote_components": ["ejs:github"],
         "windowsfilenames": True,
         "trim_file_name": 180,
         "no_color": True,
@@ -605,7 +617,7 @@ def _base_ydl_opts(
     if FORCE_IPV4 and IS_CLOUD_MODE:
         opts["source_address"] = "0.0.0.0"
 
-    if POT_SERVER_URL:
+    if use_pot and POT_SERVER_URL:
         ea = opts.setdefault("extractor_args", {})
         ea.setdefault("youtubepot-bgutilhttp", {})["base_url"] = [POT_SERVER_URL]
 
@@ -808,7 +820,9 @@ class DownloadManager:
         self._subscribers: dict[asyncio.Queue[str], Optional[str]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_persist = 0.0
-        self._inspect_sem = threading.Semaphore(1 if IS_CLOUD_MODE else 4)
+        self._inspect_sem = threading.Semaphore(2 if IS_CLOUD_MODE else 4)
+        self._inspect_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._last_yt_strategy: Optional[str] = None
         self._load_jobs()
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -914,6 +928,28 @@ class DownloadManager:
                 return None
             return dict(j)
 
+    def _cache_key(self, url: str, has_cookies: bool) -> str:
+        norm = _candidate_urls(url)[0]
+        return f"{int(has_cookies)}|{norm}"
+
+    def _get_cached_inspect(self, key: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            entry = self._inspect_cache.get(key)
+            if not entry:
+                return None
+            ts, data = entry
+            if (time.monotonic() - ts) > 600:
+                self._inspect_cache.pop(key, None)
+                return None
+            return dict(data)
+
+    def _set_cached_inspect(self, key: str, data: dict[str, Any]) -> None:
+        with self._lock:
+            if len(self._inspect_cache) >= 64:
+                oldest = min(self._inspect_cache, key=lambda k: self._inspect_cache[k][0])
+                self._inspect_cache.pop(oldest, None)
+            self._inspect_cache[key] = (time.monotonic(), dict(data))
+
     def inspect_url(
         self,
         url: str,
@@ -921,26 +957,45 @@ class DownloadManager:
         cookies_file_id: Optional[str] = None,
         debug: bool = False,
     ) -> dict[str, Any]:
-        """Inspect any social media URL without downloading media, with smart YouTube client fallbacks."""
+        """Inspect any social media URL fast with caching, sticky winning strategy & smart YouTube fallbacks."""
         default_cookie = get_default_cookiefile()
         has_cookies = bool(cookies_file_id or cookies_browser or default_cookie is not None)
+        cache_key = self._cache_key(url, has_cookies)
 
-        if _is_youtube_url(url):
-            strategies = _youtube_strategies(url, has_cookies=has_cookies)
+        if not debug:
+            cached = self._get_cached_inspect(cache_key)
+            if cached is not None:
+                cached["cached"] = True
+                return cached
+
+        is_yt = _is_youtube_url(url)
+        if is_yt:
+            strategies = _youtube_strategies(
+                url,
+                has_cookies=has_cookies,
+                preferred=self._last_yt_strategy,
+            )
         else:
-            strategies = [("default", url, has_cookies, {})]
+            strategies = [("default", url, has_cookies, {"_use_pot": False})]
             if has_cookies:
-                strategies.append(("default_nocookies", url, False, {}))
+                strategies.append(("default_nocookies", url, False, {"_use_pot": False}))
 
         info = None
         winning_strategy = "default"
         last_exc: Optional[Exception] = None
-        attempt_log: list[dict[str, str]] = []
+        attempt_log: list[dict[str, Any]] = []
+        started_all = time.monotonic()
+        budget_s = 32.0 if IS_CLOUD_MODE else 60.0
+
         with self._inspect_sem:
             try:
                 for idx, (label, target_url, use_cookies, extra_opts) in enumerate(strategies):
+                    if idx > 0 and (time.monotonic() - started_all) >= budget_s:
+                        break
                     warnings: list[str] = []
                     tmp_cookie: Optional[Path] = None
+                    t0 = time.monotonic()
+                    use_pot = bool(extra_opts.get("_use_pot", False))
                     try:
                         if use_cookies and not cookies_file_id and not cookies_browser and default_cookie is not None:
                             tmp_cookie = _make_temp_cookie_copy(default_cookie)
@@ -950,15 +1005,18 @@ class DownloadManager:
                             logger=_SilentLogger(warnings),
                             use_cookies=use_cookies,
                             cookiefile_override=tmp_cookie,
+                            use_pot=use_pot,
                         )
                         opts.update(
                             {
                                 "skip_download": True,
                                 "noplaylist": True,
                                 "extract_flat": "in_playlist",
-                                "extractor_retries": 0 if IS_CLOUD_MODE else 1,
-                                "retries": 1 if IS_CLOUD_MODE else 2,
-                                "socket_timeout": 12 if IS_CLOUD_MODE else 15,
+                                "lazy_playlist": True,
+                                "check_formats": False,
+                                "extractor_retries": 0,
+                                "retries": 0 if IS_CLOUD_MODE else 1,
+                                "socket_timeout": 10 if IS_CLOUD_MODE else 15,
                             }
                         )
                         # Merge extractor_args so POT provider settings are never clobbered
@@ -967,20 +1025,29 @@ class DownloadManager:
                             merged_ea.update(extra_opts["extractor_args"])
                             opts["extractor_args"] = merged_ea
                         for k, v in extra_opts.items():
-                            if k != "extractor_args":
+                            if k not in ("extractor_args", "_use_pot"):
                                 opts[k] = v
                         with yt_dlp.YoutubeDL(opts) as ydl:
                             info = ydl.extract_info(target_url, download=False)
+                        elapsed_ms = int((time.monotonic() - t0) * 1000)
                         if info:
                             winning_strategy = label
-                            print(f"[inspect ok] strategy={label} url={target_url}", file=sys.stderr, flush=True)
+                            if is_yt:
+                                self._last_yt_strategy = label
+                            attempt_log.append({"strategy": label, "ok": True, "ms": elapsed_ms})
+                            print(
+                                f"[inspect ok] strategy={label} ms={elapsed_ms} url={target_url}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                             break
                     except DownloadError as exc:
                         last_exc = exc
-                        short_err = re.sub(r"\s+", " ", str(exc))[:220]
-                        attempt_log.append({"strategy": label, "error": short_err})
+                        elapsed_ms = int((time.monotonic() - t0) * 1000)
+                        short_err = re.sub(r"\s+", " ", str(exc))[:200]
+                        attempt_log.append({"strategy": label, "ok": False, "ms": elapsed_ms, "error": short_err})
                         print(
-                            f"[inspect fail] strategy={label} url={target_url}: {short_err}",
+                            f"[inspect fail] strategy={label} ms={elapsed_ms} url={target_url}: {short_err}",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -998,10 +1065,11 @@ class DownloadManager:
                         raise ValueError(msg) from exc
                     except Exception as exc:
                         last_exc = exc
-                        short_err = re.sub(r"\s+", " ", str(exc))[:220]
-                        attempt_log.append({"strategy": label, "error": short_err})
+                        elapsed_ms = int((time.monotonic() - t0) * 1000)
+                        short_err = re.sub(r"\s+", " ", str(exc))[:200]
+                        attempt_log.append({"strategy": label, "ok": False, "ms": elapsed_ms, "error": short_err})
                         print(
-                            f"[inspect err] strategy={label} url={target_url}: {short_err}",
+                            f"[inspect err] strategy={label} ms={elapsed_ms} url={target_url}: {short_err}",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -1076,7 +1144,7 @@ class DownloadManager:
         was_live = bool(info.get("was_live"))
         long_video_notice = bool(duration and duration >= 3600 * 2)  # >= 2 hours
 
-        return {
+        result = {
             "is_playlist": False,
             "id": info.get("id"),
             "title": info.get("title") or "Untitled Video",
@@ -1098,7 +1166,13 @@ class DownloadManager:
             "disk": get_disk_status(),
             "js_runtime": next(iter(JS_RUNTIMES.keys()), None),
             "client_strategy": winning_strategy,
+            "elapsed_ms": int((time.monotonic() - started_all) * 1000),
+            "cached": False,
         }
+        if debug:
+            result["debug_log"] = attempt_log
+        self._set_cached_inspect(cache_key, result)
+        return result
 
     def enqueue(
         self,
@@ -1627,6 +1701,7 @@ class DownloadManager:
                 concurrent_fragments=frags,
                 use_cookies=use_cookies,
                 cookiefile_override=cookiefile_override,
+                use_pot=bool((extra_opts or {}).get("_use_pot", False)),
             )
             opts.update(
                 {
@@ -1648,7 +1723,7 @@ class DownloadManager:
                     merged_ea.update(extra_opts["extractor_args"])
                     opts["extractor_args"] = merged_ea
                 for k, v in extra_opts.items():
-                    if k != "extractor_args":
+                    if k not in ("extractor_args", "_use_pot"):
                         opts[k] = v
             if not is_audio:
                 opts["merge_output_format"] = container

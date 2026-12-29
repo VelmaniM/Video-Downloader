@@ -62,6 +62,7 @@
     cloudMode: Boolean(API_BASE),
     clientId: getOrCreateClientId(),
     backendOnline: false,
+    inspectAbort: null,
   };
 
   function setBackendBanner(show, title, text) {
@@ -173,6 +174,9 @@
 
   function thumbProxy(url) {
     if (!url) return "";
+    if (/^https?:\/\/(i\.ytimg\.com|i9\.ytimg\.com|img\.youtube\.com)\//i.test(url)) {
+      return url;
+    }
     return apiUrl("/api/thumbnail", { url });
   }
 
@@ -254,9 +258,37 @@
     }
     $("clearUrlBtn").classList.toggle("hidden", !val);
   }
+  function extractYouTubeId(raw) {
+    const m = String(raw || "").match(/(?:youtube\.com\/(?:watch\?.*?v=|live\/|shorts\/|embed\/|v\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+    return m ? m[1] : null;
+  }
+
+  function looksLikeVideoUrl(raw) {
+    try {
+      const u = new URL(String(raw || "").trim());
+      return (u.protocol === "http:" || u.protocol === "https:") && u.hostname.includes(".");
+    } catch {
+      return false;
+    }
+  }
+
   $("urlInput").addEventListener("input", syncUrlDecor);
 
+  $("urlInput").addEventListener("paste", () => {
+    setTimeout(() => {
+      syncUrlDecor();
+      const val = $("urlInput").value.trim();
+      if (looksLikeVideoUrl(val)) {
+        runInspect(val);
+      }
+    }, 30);
+  });
+
   $("clearUrlBtn").addEventListener("click", () => {
+    if (state.inspectAbort) {
+      state.inspectAbort.abort();
+      state.inspectAbort = null;
+    }
     $("urlInput").value = "";
     syncUrlDecor();
     $("urlInput").focus();
@@ -266,9 +298,14 @@
     try {
       const txt = await navigator.clipboard.readText();
       if (txt && txt.trim()) {
-        $("urlInput").value = txt.trim();
+        const clean = txt.trim();
+        $("urlInput").value = clean;
         syncUrlDecor();
-        toast("Pasted!", "ok");
+        if (looksLikeVideoUrl(clean)) {
+          runInspect(clean);
+        } else {
+          toast("Pasted!", "ok");
+        }
       } else {
         toast("Clipboard is empty", "err");
       }
@@ -280,41 +317,107 @@
 
   $("dismissErrorBtn").addEventListener("click", hideError);
 
-  // Inspect URL
-  $("inspectForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const url = $("urlInput").value.trim();
+  function showInstantPreviewSkeleton(url, previewData) {
+    const ytId = extractYouTubeId(url);
+    const plat = detectPlatform(url) || previewData?.extractor || "Video";
+    const thumbUrl = previewData?.thumbnail || (ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : "");
+
+    $("previewTitle").textContent = previewData?.title || "Fetching video details…";
+    $("previewUploader").textContent = previewData?.uploader || (ytId ? "YouTube" : "Connecting…");
+    $("previewPlatform").textContent = plat;
+    $("previewDuration").textContent = "…";
+    $("previewLive").classList.add("hidden");
+    $("previewStats").innerHTML = `<span>Loading qualities…</span>`;
+
+    const thumbEl = $("previewThumb");
+    if (thumbUrl) {
+      // Load direct YouTube CDN image instantly (0ms proxy hop!)
+      thumbEl.src = ytId && !previewData?.thumbnail ? thumbUrl : thumbProxy(thumbUrl);
+      thumbEl.style.visibility = "visible";
+    } else {
+      thumbEl.removeAttribute("src");
+      thumbEl.style.visibility = "hidden";
+    }
+
+    $("formatGrid").innerHTML = Array.from({ length: 4 }, () => `<div class="format-skeleton"></div>`).join("");
+    $("selectedSummary").innerHTML = `Fetching available qualities…`;
+    $("startDownloadBtn").disabled = true;
+    $("previewCard").classList.remove("hidden");
+  }
+
+  async function runInspect(rawUrl) {
+    const url = (rawUrl || $("urlInput").value).trim();
     if (!url) return;
 
+    if (state.inspectAbort) {
+      state.inspectAbort.abort();
+    }
+    const ctrl = new AbortController();
+    state.inspectAbort = ctrl;
+
     hideError();
-    $("previewCard").classList.add("hidden");
     $("playlistCard").classList.add("hidden");
     $("inspectBtn").disabled = true;
     $("inspectSpinner").classList.remove("hidden");
-    $("inspectBtn").querySelector(".btn-label").textContent = "Analyzing…";
+    $("inspectBtn").querySelector(".btn-label").textContent = "Fetching…";
+
+    // 1. Show instant preview immediately (0ms for YouTube thumbnails!)
+    if (extractYouTubeId(url)) {
+      showInstantPreviewSkeleton(url, null);
+      apiFetch("/api/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+        signal: ctrl.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((p) => {
+          if (ctrl.signal.aborted || !p || !p.ok) return;
+          if ($("startDownloadBtn").disabled) {
+            showInstantPreviewSkeleton(url, p);
+          }
+        })
+        .catch(() => {});
+    } else {
+      $("previewCard").classList.add("hidden");
+    }
 
     try {
       const res = await apiFetch("/api/inspect", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
+        signal: ctrl.signal,
       });
       const data = await readJsonSafe(res, "Could not analyze this link.");
+      if (ctrl.signal.aborted) return;
       if (!res.ok) throw new Error(data.detail || "Could not analyze this link.");
 
       state.inspected = data;
       if (data.is_playlist) {
+        $("previewCard").classList.add("hidden");
         renderPlaylist(data);
       } else {
         renderVideoPreview(data);
       }
     } catch (err) {
+      if (err && err.name === "AbortError") return;
+      $("previewCard").classList.add("hidden");
       showError(err.message || "Could not analyze this link.");
     } finally {
-      $("inspectBtn").disabled = false;
-      $("inspectSpinner").classList.add("hidden");
-      $("inspectBtn").querySelector(".btn-label").textContent = "Analyze Link";
+      if (state.inspectAbort === ctrl) {
+        state.inspectAbort = null;
+        $("inspectBtn").disabled = false;
+        $("inspectSpinner").classList.add("hidden");
+        $("inspectBtn").querySelector(".btn-label").textContent = "Analyze Link";
+      }
     }
+  }
+
+  // Inspect URL form submit
+  $("inspectForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    runInspect();
   });
 
   function renderVideoPreview(data) {
@@ -346,6 +449,7 @@
 
     // Always auto-select 4K 60fps Enhanced by default!
     state.selectedQuality = data.auto_option;
+    $("startDownloadBtn").disabled = false;
     renderFormatOptions();
     $("previewCard").classList.remove("hidden");
     $("previewCard").scrollIntoView({ behavior: "smooth", block: "nearest" });

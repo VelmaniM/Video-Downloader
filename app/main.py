@@ -41,7 +41,7 @@ from .config import (
     get_pot_status,
     is_safe_http_url,
 )
-from .downloader import manager
+from .downloader import _extract_youtube_id, _is_youtube_url, manager
 
 
 UID_COOKIE_NAME = "omnidl_uid"
@@ -184,6 +184,49 @@ def health():
         "proxy_configured": bool(PROXY_URL),
         "cloud_mode": IS_CLOUD_MODE,
     }
+
+
+@app.post("/api/preview")
+async def instant_preview(req: InspectRequest):
+    """Ultra-fast metadata preview (~200ms) via oEmbed while full format extraction loads."""
+    ok, clean_url_or_err = is_safe_http_url(req.url)
+    if not ok:
+        raise HTTPException(status_code=400, detail=clean_url_or_err)
+
+    if _is_youtube_url(clean_url_or_err):
+        vid = _extract_youtube_id(clean_url_or_err)
+        if not vid:
+            return {"ok": False}
+        watch_url = f"https://www.youtube.com/watch?v={vid}"
+        try:
+            async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                resp = await client.get(
+                    "https://www.youtube.com/oembed",
+                    params={"url": watch_url, "format": "json"},
+                )
+            if resp.status_code == 200:
+                d = resp.json()
+                return {
+                    "ok": True,
+                    "id": vid,
+                    "title": d.get("title") or "YouTube Video",
+                    "uploader": d.get("author_name") or "YouTube Creator",
+                    "extractor": "YouTube",
+                    "thumbnail": d.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                    "webpage_url": watch_url,
+                }
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "id": vid,
+            "title": "Loading video details…",
+            "uploader": "YouTube",
+            "extractor": "YouTube",
+            "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            "webpage_url": watch_url,
+        }
+    return {"ok": False}
 
 
 @app.post("/api/inspect")
