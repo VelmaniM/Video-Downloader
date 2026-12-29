@@ -28,6 +28,7 @@ from .config import (
     FILE_RETENTION_SECONDS,
     IS_CLOUD_MODE,
     JS_RUNTIMES,
+    POT_SERVER_URL,
     PROXY_URL,
     SPEED_PROFILES,
     STATIC_DIR,
@@ -37,6 +38,7 @@ from .config import (
     get_default_cookiefile,
     get_disk_status,
     get_js_runtime_status,
+    get_pot_status,
     is_safe_http_url,
 )
 from .downloader import manager
@@ -134,6 +136,7 @@ class InspectRequest(BaseModel):
     cookies_browser: Optional[str] = None
     cookies_file_id: Optional[str] = None
     speed_profile: str = DEFAULT_SPEED_PROFILE
+    debug: bool = False
     client_strategy: Optional[str] = None
 
 
@@ -177,6 +180,7 @@ def health():
         "default_speed_profile": DEFAULT_SPEED_PROFILE,
         "cookies_configured": get_default_cookiefile() is not None,
         "cookie_diagnostics": get_cookie_diagnostics(),
+        "pot_provider": get_pot_status(),
         "proxy_configured": bool(PROXY_URL),
         "cloud_mode": IS_CLOUD_MODE,
     }
@@ -194,6 +198,7 @@ async def inspect_url(req: InspectRequest):
             clean_url_or_err,
             None if IS_CLOUD_MODE else req.cookies_browser,
             req.cookies_file_id,
+            req.debug,
         )
         return data
     except ValueError as exc:

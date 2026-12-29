@@ -117,6 +117,7 @@ FILE_RETENTION_SECONDS = max(300, int(os.environ.get("FILE_RETENTION_SECONDS", "
 ENV_COOKIE_FILE = COOKIES_DIR / ".env_cookies.txt"
 PROXY_URL: Optional[str] = os.environ.get("YTDLP_PROXY", "").strip() or None
 FORCE_IPV4: bool = os.environ.get("YTDLP_FORCE_IPV4", "1").strip().lower() in ("1", "true", "yes")
+POT_SERVER_URL: str = os.environ.get("POT_SERVER_URL", "http://127.0.0.1:4416").strip().rstrip("/")
 
 # Cross-origin allowlist for split frontend (Vercel) -> backend (Render) hosting
 _raw_origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
@@ -268,6 +269,35 @@ def get_cookie_diagnostics() -> dict[str, Any]:
     diag["has_auth_cookie"] = auth_found > 0
     diag["expired_auth"] = auth_found > 0 and auth_expired == auth_found
     return diag
+
+
+def get_pot_status() -> dict[str, Any]:
+    """Check whether the local bgutil-pot Rust PO token server is installed and reachable."""
+    import urllib.request
+
+    binary_ok = shutil.which("bgutil-pot") is not None
+    plugin_ok = False
+    try:
+        import importlib.util
+
+        plugin_ok = importlib.util.find_spec("yt_dlp_plugins.extractor.getpot_bgutil_http") is not None
+    except Exception:
+        plugin_ok = False
+
+    server_up = False
+    if POT_SERVER_URL:
+        try:
+            with urllib.request.urlopen(f"{POT_SERVER_URL}/ping", timeout=1.5) as resp:
+                server_up = resp.status == 200
+        except Exception:
+            server_up = False
+
+    return {
+        "binary": binary_ok,
+        "plugin": plugin_ok,
+        "server_up": server_up,
+        "url": POT_SERVER_URL if server_up else None,
+    }
 
 
 def get_disk_status() -> dict[str, int | float]:

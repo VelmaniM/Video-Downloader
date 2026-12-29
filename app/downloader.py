@@ -33,6 +33,7 @@ from .config import (
     MAX_AUTO_RESUMES,
     MAX_CONCURRENT_DOWNLOADS,
     MIN_FREE_DISK_BYTES,
+    POT_SERVER_URL,
     PROXY_URL,
     SPEED_PROFILES,
     STALL_TIMEOUT_SECONDS,
@@ -506,13 +507,29 @@ def _youtube_strategies(
                 {"extractor_args": {"youtube": {"player_client": ["tv", "mweb", "web_safari"]}}},
             )
         )
+        strategies.append(
+            (
+                "tv_downgraded_cookies",
+                watch_url,
+                True,
+                {"extractor_args": {"youtube": {"player_client": ["tv_downgraded", "web_embedded"]}}},
+            )
+        )
 
     strategies.append(
         (
-            "web_embedded_nocookies",
+            "visionos_nocookies",
             watch_url,
             False,
-            {"extractor_args": {"youtube": {"player_client": ["web_embedded", "tv_simply"]}}},
+            {"extractor_args": {"youtube": {"player_client": ["visionos", "web_embedded"]}}},
+        )
+    )
+    strategies.append(
+        (
+            "tv_simply_nocookies",
+            watch_url,
+            False,
+            {"extractor_args": {"youtube": {"player_client": ["tv_simply", "mweb"]}}},
         )
     )
     strategies.append(
@@ -587,6 +604,10 @@ def _base_ydl_opts(
 
     if FORCE_IPV4 and IS_CLOUD_MODE:
         opts["source_address"] = "0.0.0.0"
+
+    if POT_SERVER_URL:
+        ea = opts.setdefault("extractor_args", {})
+        ea.setdefault("youtubepot-bgutilhttp", {})["base_url"] = [POT_SERVER_URL]
 
     if JS_RUNTIMES:
         opts["js_runtimes"] = JS_RUNTIMES
@@ -898,6 +919,7 @@ class DownloadManager:
         url: str,
         cookies_browser: Optional[str] = None,
         cookies_file_id: Optional[str] = None,
+        debug: bool = False,
     ) -> dict[str, Any]:
         """Inspect any social media URL without downloading media, with smart YouTube client fallbacks."""
         default_cookie = get_default_cookiefile()
@@ -913,6 +935,7 @@ class DownloadManager:
         info = None
         winning_strategy = "default"
         last_exc: Optional[Exception] = None
+        attempt_log: list[dict[str, str]] = []
         with self._inspect_sem:
             try:
                 for idx, (label, target_url, use_cookies, extra_opts) in enumerate(strategies):
@@ -938,7 +961,14 @@ class DownloadManager:
                                 "socket_timeout": 12 if IS_CLOUD_MODE else 15,
                             }
                         )
-                        opts.update(extra_opts)
+                        # Merge extractor_args so POT provider settings are never clobbered
+                        if "extractor_args" in extra_opts:
+                            merged_ea = dict(opts.get("extractor_args") or {})
+                            merged_ea.update(extra_opts["extractor_args"])
+                            opts["extractor_args"] = merged_ea
+                        for k, v in extra_opts.items():
+                            if k != "extractor_args":
+                                opts[k] = v
                         with yt_dlp.YoutubeDL(opts) as ydl:
                             info = ydl.extract_info(target_url, download=False)
                         if info:
@@ -947,8 +977,10 @@ class DownloadManager:
                             break
                     except DownloadError as exc:
                         last_exc = exc
+                        short_err = re.sub(r"\s+", " ", str(exc))[:220]
+                        attempt_log.append({"strategy": label, "error": short_err})
                         print(
-                            f"[inspect fail] strategy={label} url={target_url}: {str(exc)[:180]}",
+                            f"[inspect fail] strategy={label} url={target_url}: {short_err}",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -960,17 +992,25 @@ class DownloadManager:
                             )
                         if idx + 1 < len(strategies) and _should_try_fallback(str(exc)):
                             continue
-                        raise ValueError(translate_error(str(exc))) from exc
+                        msg = translate_error(str(exc))
+                        if debug:
+                            msg = f"{msg} | debug={json.dumps(attempt_log)}"
+                        raise ValueError(msg) from exc
                     except Exception as exc:
                         last_exc = exc
+                        short_err = re.sub(r"\s+", " ", str(exc))[:220]
+                        attempt_log.append({"strategy": label, "error": short_err})
                         print(
-                            f"[inspect err] strategy={label} url={target_url}: {str(exc)[:180]}",
+                            f"[inspect err] strategy={label} url={target_url}: {short_err}",
                             file=sys.stderr,
                             flush=True,
                         )
                         if idx + 1 < len(strategies) and _should_try_fallback(str(exc)):
                             continue
-                        raise ValueError(translate_error(str(exc))) from exc
+                        msg = translate_error(str(exc))
+                        if debug:
+                            msg = f"{msg} | debug={json.dumps(attempt_log)}"
+                        raise ValueError(msg) from exc
                     finally:
                         if tmp_cookie is not None:
                             tmp_cookie.unlink(missing_ok=True)
@@ -1603,7 +1643,13 @@ class DownloadManager:
                 }
             )
             if extra_opts:
-                opts.update(extra_opts)
+                if "extractor_args" in extra_opts:
+                    merged_ea = dict(opts.get("extractor_args") or {})
+                    merged_ea.update(extra_opts["extractor_args"])
+                    opts["extractor_args"] = merged_ea
+                for k, v in extra_opts.items():
+                    if k != "extractor_args":
+                        opts[k] = v
             if not is_audio:
                 opts["merge_output_format"] = container
             if job.get("embed_subtitles") and not is_audio:
