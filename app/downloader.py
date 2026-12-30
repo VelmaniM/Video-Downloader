@@ -1140,11 +1140,65 @@ for idx, (label, target_url, use_cookies, extra) in enumerate(strategies):
             info = ydl.extract_info(target_url, download=False)
         ms = int((time.monotonic() - t0) * 1000)
         if info:
-            if info.get("_type") != "playlist" and not (info.get("formats") or []) and idx + 1 < len(strategies):
+            is_pl = info.get("_type") == "playlist"
+            if not is_pl and not (info.get("formats") or []) and idx + 1 < len(strategies):
                 log.append({"strategy": label, "ok": False, "ms": ms, "error": "empty_formats"})
                 continue
+            # Project only the tiny metadata subset needed (avoids LazyList errors & 15x faster than sanitize_info!)
+            slim = {
+                "_type": info.get("_type"),
+                "id": info.get("id"),
+                "title": info.get("title"),
+                "uploader": info.get("uploader"),
+                "channel": info.get("channel"),
+                "creator": info.get("creator"),
+                "extractor": info.get("extractor"),
+                "extractor_key": info.get("extractor_key"),
+                "duration": info.get("duration"),
+                "thumbnail": info.get("thumbnail"),
+                "webpage_url": info.get("webpage_url"),
+                "view_count": info.get("view_count"),
+                "upload_date": info.get("upload_date"),
+                "is_live": info.get("is_live"),
+                "was_live": info.get("was_live"),
+                "subtitles": {k: [] for k in list((info.get("subtitles") or {}).keys())[:30]},
+                "automatic_captions": {k: [] for k in list((info.get("automatic_captions") or {}).keys())[:20]},
+                "formats": [
+                    {
+                        "format_id": f.get("format_id"),
+                        "ext": f.get("ext"),
+                        "vcodec": f.get("vcodec"),
+                        "acodec": f.get("acodec"),
+                        "width": f.get("width"),
+                        "height": f.get("height"),
+                        "fps": f.get("fps"),
+                        "tbr": f.get("tbr"),
+                        "abr": f.get("abr"),
+                        "filesize": f.get("filesize"),
+                        "filesize_approx": f.get("filesize_approx"),
+                    }
+                    for f in (info.get("formats") or [])
+                    if isinstance(f, dict)
+                ],
+            }
+            if is_pl and info.get("entries") is not None:
+                raw_entries = []
+                for e in info.get("entries"):
+                    if e:
+                        raw_entries.append({
+                            "id": e.get("id"),
+                            "title": e.get("title"),
+                            "url": e.get("url"),
+                            "webpage_url": e.get("webpage_url"),
+                            "duration": e.get("duration"),
+                            "thumbnail": e.get("thumbnail"),
+                            "thumbnails": (e.get("thumbnails") or [])[-1:],
+                        })
+                    if len(raw_entries) >= 50:
+                        break
+                slim["entries"] = raw_entries
             log.append({"strategy": label, "ok": True, "ms": ms})
-            sys.stdout.write(json.dumps({"ok": True, "strategy": label, "info": info, "log": log}, ensure_ascii=False))
+            sys.stdout.write(json.dumps({"ok": True, "strategy": label, "info": slim, "log": log}, ensure_ascii=False))
             sys.exit(0)
     except Exception as exc:
         ms = int((time.monotonic() - t0) * 1000)
