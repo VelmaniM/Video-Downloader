@@ -1049,93 +1049,162 @@ class DownloadManager:
                 self._inspect_cache.pop(oldest, None)
             self._inspect_cache[key] = (time.monotonic(), dict(data))
 
-    def _run_inspect_subprocess(
+    def _run_inspect_worker(
         self,
         *,
-        target_url: str,
-        use_cookies: bool,
-        cookie_path: Optional[Path],
-        extra_opts: dict[str, Any],
-        timeout_s: float,
-    ) -> dict[str, Any]:
-        """Run yt-dlp -J in a killable subprocess so hangs never deadlock threads or leak RAM."""
-        use_pot = bool(extra_opts.get("_use_pot", False))
-        skip_js = bool(extra_opts.get("_skip_js", False))
+        strategies: list[tuple[str, str, bool, dict[str, Any]]],
+        cookie_src: Optional[Path],
+        budget_s: float,
+    ) -> tuple[Optional[dict[str, Any]], str, list[dict[str, Any]], Optional[str]]:
+        """Run all inspect strategies in a SINGLE killable subprocess (imports yt-dlp only once!)."""
+        worker_code = r"""
+import json, os, re, shutil, sys, time
+from pathlib import Path
+import yt_dlp
 
-        cmd: list[str] = [
-            sys.executable,
-            "-m", "yt_dlp",
-            "-J",
-            "--no-warnings",
-            "--quiet",
-            "--no-playlist",
-            "--skip-download",
-            "--lazy-playlist",
-            "--no-check-formats",
-            "--no-color",
-            "--geo-bypass",
-            "--socket-timeout", "8",
-            "--retries", "0",
-            "--extractor-retries", "0",
-            "--cache-dir", str(YTDLP_CACHE_DIR),
-        ]
-        if FORCE_IPV4:
-            cmd.append("--force-ipv4")
-        if PROXY_URL:
-            cmd.extend(["--proxy", PROXY_URL])
-        if use_cookies and cookie_path is not None and cookie_path.is_file():
-            cmd.extend(["--cookies", str(cookie_path)])
-        if not skip_js and JS_RUNTIMES:
-            for rt_name, rt_cfg in JS_RUNTIMES.items():
-                rt_path = rt_cfg.get("path")
-                if rt_path:
-                    cmd.extend(["--js-runtimes", f"{rt_name}:{rt_path}"])
-        else:
-            cmd.append("--no-js-runtimes")
+cfg = json.loads(sys.stdin.read())
+strategies = cfg["strategies"]
+cookie_src = Path(cfg["cookie_src"]) if cfg.get("cookie_src") else None
+tmp_dir = Path(cfg["tmp_dir"])
+cache_dir = cfg["cache_dir"]
+force_ipv4 = bool(cfg.get("force_ipv4"))
+proxy_url = cfg.get("proxy_url")
+pot_url = cfg.get("pot_url")
+js_runtimes = cfg.get("js_runtimes") or {}
+budget_s = float(cfg.get("budget_s", 28.0))
+sock_timeout = int(cfg.get("socket_timeout", 8))
 
-        ea: dict[str, Any] = {}
-        if use_pot and POT_SERVER_URL:
-            ea["youtubepot-bgutilhttp"] = {"base_url": [POT_SERVER_URL]}
+def merge_ea(base, extra):
+    m = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (base or {}).items()}
+    for ik, val in (extra or {}).items():
+        if isinstance(val, dict) and isinstance(m.get(ik), dict):
+            s = dict(m[ik]); s.update(val); m[ik] = s
         else:
-            ea["youtube"] = {"fetch_pot": ["never"]}
-        if "extractor_args" in extra_opts:
-            ea = _merge_extractor_args(ea, extra_opts["extractor_args"])
-        for ie_key, kvs in ea.items():
-            if not isinstance(kvs, dict) or not kvs:
+            m[ik] = dict(val) if isinstance(val, dict) else val
+    return m
+
+def should_fallback(msg):
+    low = (msg or "").lower()
+    return any(t in low for t in (
+        "not a bot", "sign in", "login required", "log in", "no video formats found",
+        "requested format is not available", "live event has ended", "http error 403",
+        "forbidden", "cookies", "video unavailable", "not available", "player response",
+        "extraction failed", "timed out", "timeout", "page needs to be reloaded",
+    ))
+
+started = time.monotonic()
+log = []
+last_err = None
+bot_err = None
+
+for idx, (label, target_url, use_cookies, extra) in enumerate(strategies):
+    if idx > 0 and (time.monotonic() - started) >= budget_s:
+        break
+    t0 = time.monotonic()
+    tmp_cookie = None
+    try:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "extract_flat": "in_playlist",
+            "lazy_playlist": True,
+            "check_formats": False,
+            "no_color": True,
+            "geo_bypass": True,
+            "socket_timeout": sock_timeout,
+            "retries": 0,
+            "extractor_retries": 0,
+            "cachedir": cache_dir,
+        }
+        if force_ipv4:
+            opts["source_address"] = "0.0.0.0"
+        if proxy_url:
+            opts["proxy"] = proxy_url
+        if use_cookies and cookie_src and cookie_src.is_file():
+            tmp_cookie = tmp_dir / f".ck_{os.getpid()}_{idx}.txt"
+            shutil.copyfile(cookie_src, tmp_cookie)
+            opts["cookiefile"] = str(tmp_cookie)
+        use_pot = bool(extra.get("_use_pot", False))
+        skip_js = bool(extra.get("_skip_js", False))
+        opts["js_runtimes"] = {} if skip_js else js_runtimes
+        ea = {"youtubepot-bgutilhttp": {"base_url": [pot_url]}} if (use_pot and pot_url) else {"youtube": {"fetch_pot": ["never"]}}
+        if "extractor_args" in extra:
+            ea = merge_ea(ea, extra["extractor_args"])
+        opts["extractor_args"] = ea
+        for k, v in extra.items():
+            if k not in ("extractor_args", "_use_pot", "_skip_js"):
+                opts[k] = v
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target_url, download=False)
+        ms = int((time.monotonic() - t0) * 1000)
+        if info:
+            if info.get("_type") != "playlist" and not (info.get("formats") or []) and idx + 1 < len(strategies):
+                log.append({"strategy": label, "ok": False, "ms": ms, "error": "empty_formats"})
                 continue
-            parts = []
-            for k, v in kvs.items():
-                vals = v if isinstance(v, (list, tuple)) else [v]
-                parts.append(f"{k}={','.join(str(x) for x in vals)}")
-            if parts:
-                cmd.extend(["--extractor-args", f"{ie_key}:{';'.join(parts)}"])
+            log.append({"strategy": label, "ok": True, "ms": ms})
+            sys.stdout.write(json.dumps({"ok": True, "strategy": label, "info": info, "log": log}, ensure_ascii=False))
+            sys.exit(0)
+    except Exception as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        err = re.sub(r"\s+", " ", str(exc))[:220]
+        last_err = str(exc)
+        if "not a bot" in err.lower():
+            bot_err = str(exc)
+        log.append({"strategy": label, "ok": False, "ms": ms, "error": err})
+        if idx + 1 < len(strategies) and should_fallback(str(exc)):
+            continue
+        break
+    finally:
+        if tmp_cookie is not None:
+            try:
+                tmp_cookie.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-        cmd.extend(["--", target_url])
-
+sys.stdout.write(json.dumps({"ok": False, "error": bot_err or last_err or "Extraction failed.", "log": log}, ensure_ascii=False))
+"""
+        payload = json.dumps(
+            {
+                "strategies": [
+                    [label, target_url, use_cookies, extra]
+                    for label, target_url, use_cookies, extra in strategies
+                ],
+                "cookie_src": str(cookie_src) if cookie_src is not None else None,
+                "tmp_dir": str(COOKIES_DIR),
+                "cache_dir": str(YTDLP_CACHE_DIR),
+                "force_ipv4": FORCE_IPV4,
+                "proxy_url": PROXY_URL,
+                "pot_url": POT_SERVER_URL,
+                "js_runtimes": JS_RUNTIMES,
+                "budget_s": budget_s,
+                "socket_timeout": 10 if IS_CLOUD_MODE else 12,
+            }
+        )
         proc = subprocess.Popen(
-            cmd,
+            [sys.executable, "-c", worker_code],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
         )
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
+            stdout, _ = proc.communicate(input=payload, timeout=budget_s + 8.0)
         except subprocess.TimeoutExpired as exc:
             proc.kill()
             try:
                 proc.communicate(timeout=2)
             except Exception:
                 pass
-            raise TimeoutError(f"Timed out after {timeout_s:.0f}s") from exc
+            raise TimeoutError(f"Timed out after {budget_s:.0f}s") from exc
 
-        if proc.returncode != 0 or not (stdout or "").strip():
-            err_msg = (stderr or "").strip() or f"yt-dlp exited with code {proc.returncode}"
-            raise DownloadError(err_msg)
-
-        data = json.loads(stdout)
-        if not isinstance(data, dict):
-            raise DownloadError("Unexpected response format from extractor.")
-        return data
+        if not (stdout or "").strip():
+            raise DownloadError("Extractor exited without returning data.")
+        res = json.loads(stdout)
+        if res.get("ok"):
+            return res.get("info"), res.get("strategy") or "default", res.get("log") or [], None
+        return None, "default", res.get("log") or [], res.get("error") or "Extraction failed."
 
     def inspect_url(
         self,
@@ -1144,7 +1213,7 @@ class DownloadManager:
         cookies_file_id: Optional[str] = None,
         debug: bool = False,
     ) -> dict[str, Any]:
-        """Inspect any social media URL fast via killable subprocess, caching & smart YouTube fallbacks."""
+        """Inspect any social media URL fast via single killable subprocess, caching & smart YouTube fallbacks."""
         default_cookie = get_default_cookiefile()
         has_cookies = bool(cookies_file_id or cookies_browser or default_cookie is not None)
         cache_key = self._cache_key(url, has_cookies)
@@ -1168,7 +1237,6 @@ class DownloadManager:
             if has_cookies:
                 strategies.append(("default_nocookies", url, False, {"_use_pot": False, "_skip_js": True}))
 
-        # Resolve cookie source once (only local mode supports cookies_browser directly via in-process)
         cookie_src: Optional[Path] = None
         if cookies_file_id:
             safe_name = Path(cookies_file_id).name
@@ -1183,88 +1251,46 @@ class DownloadManager:
         last_exc: Optional[Exception] = None
         attempt_log: list[dict[str, Any]] = []
         started_all = time.monotonic()
-        budget_s = 26.0 if IS_CLOUD_MODE else 45.0
+        budget_s = 28.0 if IS_CLOUD_MODE else 45.0
 
         acquired = self._inspect_sem.acquire(timeout=18.0)
         if not acquired:
             raise ValueError("Server is busy analyzing another link. Please retry in a few seconds.")
         try:
-            for idx, (label, target_url, use_cookies, extra_opts) in enumerate(strategies):
-                remaining = budget_s - (time.monotonic() - started_all)
-                if idx > 0 and remaining < 3.0:
-                    break
-                tmp_cookie: Optional[Path] = None
-                t0 = time.monotonic()
-                per_timeout = min(
-                    13.0 if label.endswith("_full") else 10.0,
-                    max(4.0, remaining if remaining > 0 else 8.0),
+            try:
+                info, winning_strategy, attempt_log, err_str = self._run_inspect_worker(
+                    strategies=strategies,
+                    cookie_src=cookie_src,
+                    budget_s=budget_s,
                 )
-                try:
-                    if use_cookies and cookie_src is not None:
-                        tmp_cookie = _make_temp_cookie_copy(cookie_src)
-                    info = self._run_inspect_subprocess(
-                        target_url=target_url,
-                        use_cookies=use_cookies,
-                        cookie_path=tmp_cookie,
-                        extra_opts=extra_opts,
-                        timeout_s=per_timeout,
-                    )
-                    elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    if info:
-                        if (
-                            info.get("_type") != "playlist"
-                            and not (info.get("formats") or [])
-                            and idx + 1 < len(strategies)
-                        ):
-                            attempt_log.append({"strategy": label, "ok": False, "ms": elapsed_ms, "error": "empty_formats"})
-                            info = None
-                            continue
-                        winning_strategy = label
-                        if is_yt and not label.endswith("_full"):
-                            self._last_yt_strategy = label
-                        attempt_log.append({"strategy": label, "ok": True, "ms": elapsed_ms})
-                        print(
-                            f"[inspect ok] strategy={label} ms={elapsed_ms} url={target_url}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        break
-                except (DownloadError, TimeoutError) as exc:
-                    last_exc = exc
-                    elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    short_err = re.sub(r"\s+", " ", str(exc))[:200]
-                    attempt_log.append({"strategy": label, "ok": False, "ms": elapsed_ms, "error": short_err})
+                for entry in attempt_log:
+                    tag = "inspect ok" if entry.get("ok") else "inspect fail"
                     print(
-                        f"[inspect fail] strategy={label} ms={elapsed_ms} url={target_url}: {short_err}",
+                        f"[{tag}] strategy={entry.get('strategy')} ms={entry.get('ms')} {entry.get('error','')}",
                         file=sys.stderr,
                         flush=True,
                     )
-                    can_retry = isinstance(exc, TimeoutError) or _should_try_fallback(str(exc))
-                    if idx + 1 < len(strategies) and can_retry:
-                        continue
-                    msg = translate_error(str(exc))
+                if info and is_yt and not winning_strategy.endswith("_full"):
+                    self._last_yt_strategy = winning_strategy
+                if not info:
+                    msg = translate_error(err_str or "Extraction failed.")
                     if debug:
                         msg = f"{msg} | debug={json.dumps(attempt_log)}"
-                    raise ValueError(msg) from exc
-                except Exception as exc:
-                    last_exc = exc
-                    elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    short_err = re.sub(r"\s+", " ", str(exc))[:200]
-                    attempt_log.append({"strategy": label, "ok": False, "ms": elapsed_ms, "error": short_err})
-                    print(
-                        f"[inspect err] strategy={label} ms={elapsed_ms} url={target_url}: {short_err}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    if idx + 1 < len(strategies) and _should_try_fallback(str(exc)):
-                        continue
-                    msg = translate_error(str(exc))
-                    if debug:
-                        msg = f"{msg} | debug={json.dumps(attempt_log)}"
-                    raise ValueError(msg) from exc
-                finally:
-                    if tmp_cookie is not None:
-                        tmp_cookie.unlink(missing_ok=True)
+                    raise ValueError(msg)
+            except TimeoutError as exc:
+                last_exc = exc
+                msg = translate_error(str(exc))
+                if debug:
+                    msg = f"{msg} | debug={json.dumps(attempt_log)}"
+                raise ValueError(msg) from exc
+            except ValueError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                msg = translate_error(str(exc))
+                if debug:
+                    msg = f"{msg} | debug={json.dumps(attempt_log)}"
+                raise ValueError(msg) from exc
         finally:
             self._inspect_sem.release()
             if IS_CLOUD_MODE:
