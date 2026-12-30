@@ -20,13 +20,13 @@
       ]
     },
     {
-      "source": "/config.js",
+      "source": "/(app.js|style.css|config.js)",
       "headers": [
         { "key": "Cache-Control", "value": "no-cache, max-age=0, must-revalidate" }
       ]
     },
     {
-      "source": "/static/config.js",
+      "source": "/static/(app.js|style.css|config.js)",
       "headers": [
         { "key": "Cache-Control", "value": "no-cache, max-age=0, must-revalidate" }
       ]

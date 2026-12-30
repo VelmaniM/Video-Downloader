@@ -137,10 +137,12 @@ app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
 @app.middleware("http")
 async def allow_private_network_access(request: Request, call_next):
-    """Allow HTTPS Vercel frontend to seamlessly connect to local 127.0.0.1 OmniDL in Chrome/Edge."""
+    """Allow HTTPS Vercel/Render frontend to seamlessly connect to local 127.0.0.1 OmniDL in Chrome/Edge."""
     response = await call_next(request)
     if request.headers.get("access-control-request-private-network") == "true":
         response.headers["Access-Control-Allow-Private-Network"] = "true"
+    if request.url.path in ("/", "/static/app.js", "/static/config.js", "/static/style.css"):
+        response.headers["Cache-Control"] = "no-cache, max-age=0, must-revalidate"
     return response
 
 

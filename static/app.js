@@ -85,16 +85,28 @@
     if (openFolderBtn) {
       openFolderBtn.classList.toggle("hidden", state.cloudMode);
     }
+    const badge = $("engineBadge");
+    if (badge && state.backendOnline) {
+      if (state.cloudMode) {
+        badge.textContent = "☁️ Cloud";
+        badge.className = "engine-badge cloud";
+      } else {
+        badge.textContent = "🟢 Fast Local";
+        badge.className = "engine-badge local";
+      }
+      badge.classList.remove("hidden");
+    }
   }
 
-  async function probeLocalBridge() {
+  async function probeLocalBridge(timeoutMs = 3000) {
     if (!CAN_PROBE_LOCAL) return null;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 900);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(`${LOCAL_BRIDGE_BASE}/api/health`, {
         mode: "cors",
         credentials: "omit",
+        cache: "no-store",
         signal: ctrl.signal,
       });
       if (!res.ok) return null;
@@ -106,6 +118,22 @@
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function ensureLocalIfAvailable() {
+    if (!CAN_PROBE_LOCAL || activeApiBase === LOCAL_BRIDGE_BASE) return false;
+    const localHealth = await probeLocalBridge(2500);
+    if (localHealth) {
+      activeApiBase = LOCAL_BRIDGE_BASE;
+      state.backendOnline = true;
+      state.cloudMode = Boolean(localHealth.cloud_mode);
+      setBackendBanner(false);
+      syncModeUI();
+      connectSSE();
+      renderJobs();
+      return true;
+    }
+    return false;
   }
 
   async function checkBackendHealth(retries = 4) {
@@ -420,6 +448,11 @@
       $("previewCard").classList.add("hidden");
     }
 
+    // Always re-check if local Mac engine became reachable before hitting cloud
+    if (CAN_PROBE_LOCAL && activeApiBase !== LOCAL_BRIDGE_BASE) {
+      await ensureLocalIfAvailable();
+    }
+
     try {
       const res = await apiFetch("/api/inspect", {
         method: "POST",
@@ -429,7 +462,13 @@
       });
       const data = await readJsonSafe(res, "Could not analyze this link.");
       if (ctrl.signal.aborted) return;
-      if (!res.ok) throw new Error(data.detail || "Could not analyze this link.");
+      if (!res.ok) {
+        const msg = data.detail || "Could not analyze this link.";
+        if (state.cloudMode && CAN_PROBE_LOCAL && msg.toLowerCase().includes("platform verification")) {
+          throw new Error(`${msg} Allow "Local network" access in Chrome site settings (or open http://127.0.0.1:8765 directly) for instant zero-error YouTube fetching.`);
+        }
+        throw new Error(msg);
+      }
 
       state.inspected = data;
       if (data.is_playlist) {
