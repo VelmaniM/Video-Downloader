@@ -120,8 +120,9 @@ async def ensure_session_cookie(request: Request, call_next):
 
 
 # Register CORS outermost so preflight OPTIONS and error responses include CORS headers
-app.add_middleware(
-    CORSMiddleware,
+import inspect as _inspect
+
+_cors_kwargs = dict(
     allow_origins=ALLOWED_ORIGINS,
     allow_origin_regex=ALLOWED_ORIGIN_REGEX,
     allow_credentials=True,
@@ -129,6 +130,18 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Content-Disposition", "Content-Length", "Content-Range", "Accept-Ranges"],
 )
+if "allow_private_network" in _inspect.signature(CORSMiddleware.__init__).parameters:
+    _cors_kwargs["allow_private_network"] = True
+app.add_middleware(CORSMiddleware, **_cors_kwargs)
+
+
+@app.middleware("http")
+async def allow_private_network_access(request: Request, call_next):
+    """Allow HTTPS Vercel frontend to seamlessly connect to local 127.0.0.1 OmniDL in Chrome/Edge."""
+    response = await call_next(request)
+    if request.headers.get("access-control-request-private-network") == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 
 class InspectRequest(BaseModel):

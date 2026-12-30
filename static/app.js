@@ -1,7 +1,10 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const API_BASE = String(window.OMNIDL_API_BASE || "").trim().replace(/\/+$/, "");
+  const REMOTE_API_BASE = String(window.OMNIDL_API_BASE || "").trim().replace(/\/+$/, "");
+  const LOCAL_BRIDGE_BASE = "http://127.0.0.1:8765";
+  const CAN_PROBE_LOCAL = Boolean(REMOTE_API_BASE) && !["localhost", "127.0.0.1"].includes(window.location.hostname || "");
+  let activeApiBase = REMOTE_API_BASE;
 
   function getOrCreateClientId() {
     const key = "omnidl_uid";
@@ -28,7 +31,7 @@
   }
 
   function apiUrl(path, params) {
-    const base = `${API_BASE}${path}`;
+    const base = `${activeApiBase}${path}`;
     if (!params) return base;
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
@@ -39,7 +42,7 @@
   }
 
   function fileDownloadUrl(jobId) {
-    return apiUrl(`/api/files/${encodeURIComponent(jobId)}`, state.cloudMode || API_BASE ? { uid: state.clientId } : null);
+    return apiUrl(`/api/files/${encodeURIComponent(jobId)}`, state.cloudMode || activeApiBase ? { uid: state.clientId } : null);
   }
 
   function apiFetch(path, options = {}) {
@@ -48,7 +51,7 @@
     return fetch(apiUrl(path), {
       ...options,
       headers,
-      credentials: API_BASE ? "omit" : "same-origin",
+      credentials: activeApiBase ? "omit" : "same-origin",
     });
   }
 
@@ -59,7 +62,7 @@
     jobs: new Map(),
     autoHandled: new Set(),
     eventSource: null,
-    cloudMode: Boolean(API_BASE),
+    cloudMode: Boolean(REMOTE_API_BASE),
     clientId: getOrCreateClientId(),
     backendOnline: false,
     inspectAbort: null,
@@ -80,13 +83,48 @@
   function syncModeUI() {
     const openFolderBtn = $("openFolderBtn");
     if (openFolderBtn) {
-      openFolderBtn.classList.toggle("hidden", state.cloudMode || Boolean(API_BASE));
+      openFolderBtn.classList.toggle("hidden", state.cloudMode);
+    }
+  }
+
+  async function probeLocalBridge() {
+    if (!CAN_PROBE_LOCAL) return null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 900);
+    try {
+      const res = await fetch(`${LOCAL_BRIDGE_BASE}/api/health`, {
+        mode: "cors",
+        credentials: "omit",
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return null;
+      const d = await res.json();
+      if (d && d.ok) return d;
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   async function checkBackendHealth(retries = 4) {
+    // 1. On Vercel, auto-connect to user's local OmniDL engine if running (zero bot blocks + 4K60 speed!)
+    if (CAN_PROBE_LOCAL) {
+      const localHealth = await probeLocalBridge();
+      if (localHealth) {
+        activeApiBase = LOCAL_BRIDGE_BASE;
+        state.backendOnline = true;
+        state.cloudMode = Boolean(localHealth.cloud_mode);
+        setBackendBanner(false);
+        syncModeUI();
+        renderJobs();
+        return true;
+      }
+    }
+
     let slowTimer = null;
-    if (API_BASE) {
+    if (activeApiBase) {
       slowTimer = setTimeout(() => {
         if (!state.backendOnline) {
           setBackendBanner(
@@ -105,7 +143,7 @@
           if (res.ok) {
             const d = await res.json();
             state.backendOnline = true;
-            state.cloudMode = Boolean(d.cloud_mode || API_BASE);
+            state.cloudMode = Boolean(d.cloud_mode);
             setBackendBanner(false);
             syncModeUI();
             renderJobs();
@@ -126,7 +164,7 @@
           await new Promise((r) => setTimeout(r, Math.min(2000 * (attempt + 1), 8000)));
         }
       }
-      if (API_BASE) {
+      if (activeApiBase) {
         setBackendBanner(
           true,
           "Backend server is currently offline",
@@ -789,6 +827,6 @@
 
   // Wait for /api/health first so backend readiness & cloud mode are confirmed before opening EventSource
   healthReady.then((ok) => {
-    if (ok || !API_BASE) connectSSE();
+    if (ok || !activeApiBase) connectSSE();
   });
 })();
