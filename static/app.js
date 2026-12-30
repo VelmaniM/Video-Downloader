@@ -3,7 +3,7 @@
 
   const REMOTE_API_BASE = String(window.OMNIDL_API_BASE || "").trim().replace(/\/+$/, "");
   const LOCAL_BRIDGE_BASE = "http://127.0.0.1:8765";
-  const CAN_PROBE_LOCAL = Boolean(REMOTE_API_BASE) && !["localhost", "127.0.0.1"].includes(window.location.hostname || "");
+  const CAN_PROBE_LOCAL = !["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname || "");
   let activeApiBase = REMOTE_API_BASE;
 
   function getOrCreateClientId() {

@@ -125,7 +125,7 @@ _raw_origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
 ALLOWED_ORIGINS: list[str] = [o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip()]
 ALLOWED_ORIGIN_REGEX: str = os.environ.get(
     "ALLOWED_ORIGIN_REGEX",
-    r"^https://([a-z0-9-]+\.)*vercel\.app$|^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    r"^https://([a-z0-9-]+\.)*(vercel\.app|onrender\.com)$|^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
 ).strip()
 
 # Concurrency & resilience defaults (tuned down on cloud free tiers to prevent OOM restarts)
